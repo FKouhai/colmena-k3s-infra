@@ -43,4 +43,11 @@ in
     copernico
     franky
   ];
+  # K8s API OIDC drop-in (Pocket ID issuer + kubectl client ID). Content is
+  # the full config.yaml.d snippet, so identifiers stay out of the public repo.
+  # Rekey after editing recipients: `agenix -r`
+  "k8s-oidc.yaml.age".publicKeys = [
+    worker05
+    franky
+  ];
 }

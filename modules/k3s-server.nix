@@ -43,6 +43,15 @@
     mode = "0400";
   };
 
+  # Onboarding = add them to the `ops` group in Pocket ID; RBAC
+  # binds that group
+  age.secrets.k8s-oidc-yaml = {
+    file = ../secrets/k8s-oidc.yaml.age;
+    path = "/etc/rancher/k3s/config.yaml.d/oidc.yaml";
+    owner = "root";
+    mode = "0400";
+  };
+
   services.k3s = {
     package = pkgs.k3s;
     enable = true;
