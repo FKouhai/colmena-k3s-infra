@@ -37,4 +37,10 @@ in
     copernico
     franky
   ];
+  # Tailscale auth key for copernico's exit-node advertisement.
+  # Generate in admin console (reusable key), then `agenix -e secrets/tailscale-authkey.age`.
+  "tailscale-authkey.age".publicKeys = [
+    copernico
+    franky
+  ];
 }

@@ -115,7 +115,20 @@
   hardware.enableRedistributableFirmware = true;
   hardware.cpu.amd.updateMicrocode = true;
 
-  services.tailscale.enable = true;
+  services.tailscale = {
+    enable = true;
+    # "server": sysctl forwarding + allow advertising exit node / routes.
+    useRoutingFeatures = "server";
+    # advertise particular routes
+    extraUpFlags = [
+      "--advertise-exit-node"
+      "--advertise-routes=192.168.0.0/24,192.168.0.2/32,192.168.0.19/32,192.168.0.101/32,192.168.0.102/32,192.168.0.103/32,192.168.0.104/32,192.168.0.105/32,192.168.0.106/32,192.168.0.240/32"
+    ];
+    # One-time auth on first boot; tailscaled state persists afterwards.
+    # Key material lives in secrets/tailscale-authkey.age (agenix).
+    authKeyFile = config.age.secrets.tailscale-authkey.path;
+  };
+  age.secrets.tailscale-authkey.file = ../secrets/tailscale-authkey.age;
   networking.firewall.trustedInterfaces = [ "tailscale0" ];
 
   nix.settings = {
