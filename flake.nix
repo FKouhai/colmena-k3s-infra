@@ -16,7 +16,7 @@
       url = "github:astro/microvm.nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
-    nix-cachyos-kernel.url = "github:xddxdd/nix-cachyos-kernel/2e3d6f313f83b7eacd94467c0f693c87774872a5"; # pin to 7.1.8 for cilium #48016 — 7.2 breaks FnSetRetval probe (fixed in cilium 67c619c not yet in 1.20.1)
+    nix-cachyos-kernel.url = "github:xddxdd/nix-cachyos-kernel";
   };
 
   outputs =
