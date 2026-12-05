@@ -16,6 +16,10 @@
       url = "github:astro/microvm.nix";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    colmena = {
+      url = "github:nix-community/colmena";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
     nix-cachyos-kernel.url = "github:xddxdd/nix-cachyos-kernel";
   };
 
@@ -28,6 +32,7 @@
       disko,
       microvm,
       nix-cachyos-kernel,
+      colmena,
     }:
     let
       lib = nixpkgs.lib;
@@ -164,6 +169,8 @@
         };
       };
 
+      colmenaHive = colmena.lib.makeHive self.outputs.colmena;
+
       nixosConfigurations.copernico = nixpkgs.lib.nixosSystem {
         specialArgs = { inherit agenix; };
         modules = [
@@ -185,10 +192,14 @@
         ];
       };
 
-      devShells.x86_64-linux.default = nixpkgs.legacyPackages.x86_64-linux.mkShell {
-        packages = with nixpkgs.legacyPackages.x86_64-linux; [
-          colmena
-        ];
-      };
+      devShells.x86_64-linux.default =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+        in
+        pkgs.mkShell {
+          packages = [
+            pkgs.colmena
+          ];
+        };
     };
 }
