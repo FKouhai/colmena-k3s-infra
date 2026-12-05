@@ -112,6 +112,25 @@
   ];
   boot.kernelModules = [ "kvm-amd" ];
 
+  # kexec robustness: a kexec'd kernel fails stage-2 module autoload
+  # (br0 creation EOPNOTSUPP, /boot vfat unknown fs → emergency mode with
+  # no console or network), while stage-1 initrd loading demonstrably works.
+  # Force-load everything the headless hypervisor needs to reach sshd +
+  # guests into the initrd instead. Display (nouveau/GeForce 210) is
+  # deliberately excluded: it likely never re-inits across kexec, and a
+  # headless box doesn't need it.
+  boot.initrd.kernelModules = [
+    "bridge" # br0
+    "vfat" # /boot ESP
+    "nls_cp437"
+    "nls_iso8859_1"
+    "r8169" # enp37s0
+    "tun" # microvm tap devices
+    "kvm"
+    "kvm_amd"
+    "br_netfilter"
+  ];
+
   hardware.enableRedistributableFirmware = true;
   hardware.cpu.amd.updateMicrocode = true;
 
@@ -147,6 +166,10 @@
     dates = "weekly";
     options = "--delete-older-than 14d";
   };
+
+  environment.systemPackages = with pkgs; [
+    kexec-tools # kexec -s/-l for fast reboots (cold boot remains the default)
+  ];
 
   system.stateVersion = "24.11";
 }
