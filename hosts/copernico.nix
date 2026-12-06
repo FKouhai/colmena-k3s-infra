@@ -99,6 +99,14 @@
     };
   };
 
+  # NAS share (same Babylon export the x86 guests use). nofail: a down NAS
+  # must never stall the hypervisor's boot; the dump sync simply fails.
+  fileSystems."/mnt/NAS" = {
+    device = "192.168.0.33:/mnt/user/Babylon";
+    fsType = "nfs";
+    options = [ "nofail" ];
+  };
+
   boot.loader.systemd-boot.enable = true;
   boot.loader.efi.canTouchEfiVariables = true;
 
