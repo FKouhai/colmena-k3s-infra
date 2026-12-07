@@ -6,6 +6,14 @@
 }:
 
 {
+  # Post-quantum migration (transition): try the classic host key first,
+  # then the PQ identity. Old path stays until the final cutover, when
+  # secrets become PQ-only and this list can drop the first entry.
+  age.identityPaths = [
+    "/etc/ssh/ssh_host_ed25519_key"
+    "/etc/age/pq-identity"
+  ];
+
   nix.settings = {
     experimental-features = [
       "nix-command"
