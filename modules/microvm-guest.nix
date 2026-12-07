@@ -1,13 +1,31 @@
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 {
+  age.identityPaths = lib.mkForce [
+    "/var/lib/ssh/ssh_host_ed25519_key"
+    "/var/lib/age/pq-identity"
+  ];
+
   services.openssh.hostKeys = [
-    { path = "/var/lib/ssh/ssh_host_ed25519_key"; type = "ed25519"; }
-    { path = "/var/lib/ssh/ssh_host_rsa_key"; type = "rsa"; bits = 4096; }
+    {
+      path = "/var/lib/ssh/ssh_host_ed25519_key";
+      type = "ed25519";
+    }
+    {
+      path = "/var/lib/ssh/ssh_host_rsa_key";
+      type = "rsa";
+      bits = 4096;
+    }
   ];
 
   systemd.tmpfiles.rules = [
     "d /var/lib/ssh 0700 root root -"
+    "d /var/lib/age 0700 root root -"
   ];
 
   # Bind-mount a persistent directory over /etc/rancher/node so the k3s node
@@ -19,7 +37,10 @@
     wantedBy = [ "k3s.service" ];
     wants = [ "var.mount" ];
     requires = [ "var.mount" ];
-    after = [ "local-fs.target" "var.mount" ];
+    after = [
+      "local-fs.target"
+      "var.mount"
+    ];
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
@@ -44,8 +65,15 @@
   };
 
   systemd.services.k3s = {
-    after = [ "network-online.target" "var.mount" "k3s-node-passwd-mount.service" ];
+    after = [
+      "network-online.target"
+      "var.mount"
+      "k3s-node-passwd-mount.service"
+    ];
     wants = [ "network-online.target" ];
-    requires = [ "var.mount" "k3s-node-passwd-mount.service" ];
+    requires = [
+      "var.mount"
+      "k3s-node-passwd-mount.service"
+    ];
   };
 }
