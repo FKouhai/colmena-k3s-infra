@@ -142,6 +142,20 @@
   hardware.enableRedistributableFirmware = true;
   hardware.cpu.amd.updateMicrocode = true;
 
+  # Disk health: these SSDs hold Postgres, the microVM images, and everything
+  # else. smartd watches + logs (journal → Alloy → Loki); the exporter feeds
+  # Prometheus for Grafana alerting. self-tests run on smartd's schedule.
+  services.smartd = {
+    enable = true;
+    autodetect = true;
+  };
+  services.prometheus.exporters.smartctl = {
+    enable = true;
+    port = 9633;
+  };
+  # Scraped from cluster pods (SNAT'd to node LAN IPs, same as postgres).
+  networking.firewall.interfaces.br0.allowedTCPPorts = [ 9633 ];
+
   services.tailscale = {
     enable = true;
     # "server": sysctl forwarding + allow advertising exit node / routes.
