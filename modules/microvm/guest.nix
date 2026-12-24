@@ -33,6 +33,24 @@
       after = [ "var.mount" ];
       wants = [ "var.mount" ];
     };
+
+    # First-boot PQ age identity: generates /var/lib/age/pq-identity (and the
+    # harvestable .pub) once; the private key never leaves the guest. Operator
+    # flow: boot → copy pq-identity.pub into secrets/keys.nix (pq.<host>) →
+    # create .age files → rekey → rebuild with secrets enabled.
+    services.pq-identity = {
+      description = "Generate post-quantum age identity (first boot)";
+      wantedBy = [ "multi-user.target" ];
+      unitConfig.ConditionPathExists = "!/var/lib/age/pq-identity";
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = [
+          "${lib.getExe' pkgs.age "age-keygen"} -pq -o /var/lib/age/pq-identity"
+          "${lib.getExe' pkgs.age "age-keygen"} -y -o /var/lib/age/pq-identity.pub /var/lib/age/pq-identity"
+        ];
+      };
+    };
   };
 
 }

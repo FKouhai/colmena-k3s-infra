@@ -93,8 +93,19 @@ in
         }
       ];
 
-      # Share the host nix store read-only; microvm.nix overlays a writable
-      # tmpfs layer so the VM sees a normal /nix/store.
+      volumes = [
+        {
+          image = "${config.networking.hostName}-var.img";
+          mountPoint = "/var";
+          size = cfg.varSize; # 120 GiB — containerd cache, k3s state, nix overlay
+        }
+      ];
+    }
+    # Share the host nix store read-only (QEMU only — 9p/virtiofs shares are
+    # not implemented for Firecracker; FC guests carry their store in the
+    # root image instead). microvm.nix overlays a writable tmpfs layer so
+    # the VM sees a normal /nix/store.
+    // lib.optionalAttrs (cfg.hypervisor == "qemu") {
       shares = [
         {
           tag = "ro-store";
@@ -103,14 +114,6 @@ in
         }
       ];
       writableStoreOverlay = "/var/nix-rw-store";
-
-      volumes = [
-        {
-          image = "${config.networking.hostName}-var.img";
-          mountPoint = "/var";
-          size = cfg.varSize; # 120 GiB — containerd cache, k3s state, nix overlay
-        }
-      ];
     };
   };
 }

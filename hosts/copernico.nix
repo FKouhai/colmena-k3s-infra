@@ -105,6 +105,7 @@
       "epsylon"
       "worker03"
       "worker04"
+      "reviewer"
     ];
   };
 
