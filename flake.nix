@@ -140,15 +140,7 @@
             agenix.nixosModules.default
             ./hosts/copernico.nix
             ./hosts/copernico-disk.nix
-            # Inject aphelion-logd into each VM definition so the image built
-            # by copernico also carries the daemon.
-            {
-              microvm.vms = {
-                epsylon.config.imports = microvmLogd;
-                worker03.config.imports = microvmLogd;
-                worker04.config.imports = microvmLogd;
-              };
-            }
+            { hypervisor.logd = microvmLogd; }
           ];
           deployment = {
             targetHost = "192.168.0.19";

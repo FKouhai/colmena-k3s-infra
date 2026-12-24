@@ -2,9 +2,9 @@
 
 {
   imports = [
-    ../modules/common.nix
-    ../modules/microvm
-    ../modules/k3s
+    ../../common.nix
+    ../default.nix
+    ../../k3s
   ];
 
   networking.hostName = "worker03";

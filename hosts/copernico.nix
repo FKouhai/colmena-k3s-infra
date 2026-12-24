@@ -13,6 +13,7 @@
     ../modules/caddy.nix
     ../modules/seaweed.nix
     ../modules/observability
+    ../modules/hypervisor
   ];
 
   observability = {
@@ -98,30 +99,13 @@
     "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFyWsnvAIM23SRQCW4AIPKeNhVeCWtez/CV1hDegCunC"
   ];
 
-  microvm = {
-    host.enable = true;
-    vms = {
-      epsylon = {
-        specialArgs = { inherit agenix; };
-        config = {
-          imports = [ ./epsylon-microvm.nix ];
-        };
-      };
-
-      worker03 = {
-        specialArgs = { inherit agenix; };
-        config = {
-          imports = [ ./worker03-microvm.nix ];
-        };
-      };
-
-      worker04 = {
-        specialArgs = { inherit agenix; };
-        config = {
-          imports = [ ./worker04-microvm.nix ];
-        };
-      };
-    };
+  hypervisor = {
+    enable = true;
+    guests = [
+      "epsylon"
+      "worker03"
+      "worker04"
+    ];
   };
 
   # NAS share (same Babylon export the x86 guests use). nofail: a down NAS

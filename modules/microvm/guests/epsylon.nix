@@ -2,17 +2,18 @@
 
 {
   imports = [
-    ../modules/common.nix
-    ../modules/microvm
-    ../modules/k3s
+    ../../common.nix
+    ../default.nix
+    ../../k3s
   ];
 
-  networking.hostName = "worker04";
+  networking.hostName = "epsylon";
 
   microvmGuest = {
     enable = true;
-    ipv4 = "192.168.0.105";
-    mac = "02:00:00:00:00:03";
+    ipv4 = "192.168.0.106";
+    mac = "02:00:00:00:00:01";
+    mem = 6144;
     nasMount.enable = true;
   };
 
