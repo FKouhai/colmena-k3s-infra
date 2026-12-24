@@ -204,7 +204,9 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
             head_sha = git(["rev-parse", "HEAD"], cwd=tmp).strip()
             base_ref = json.loads(
                 api("GET", f"/repos/{repo}/pulls/{pr_number}"))["base"]["ref"]
-            git(["fetch", "--quiet", "origin", base_ref], cwd=tmp)
+            # refs/heads/ prefix: unambiguous even for branch names
+            # starting with "-" or colliding with a tag name.
+            git(["fetch", "--quiet", "origin", f"refs/heads/{base_ref}"], cwd=tmp)
             base_sha = git(["rev-parse", "FETCH_HEAD"], cwd=tmp).strip()
             rng = f"{base_sha}...{head_sha}"
             diff = git(["diff", rng], cwd=tmp)
@@ -213,7 +215,18 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
             log("local diff failed, falling back to API diff:", repr(e))
             diff = api("GET", f"/repos/{repo}/pulls/{pr_number}.diff", accept="text/diff")
         diff = filter_diff(diff)
-        with open(os.path.join(tmp, "review.diff"), "w") as fh:
+        # PR head may contain review.diff as a symlink (open() would
+        # follow it outside tmp) or as a directory; remove the
+        # PR-supplied path first so the write neither escapes tmp nor
+        # aborts the review.
+        review_path = os.path.join(tmp, "review.diff")
+        if os.path.isdir(review_path) and not os.path.islink(review_path):
+            shutil.rmtree(review_path)
+        elif os.path.lexists(review_path):
+            os.unlink(review_path)
+        fd = os.open(review_path,
+                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+        with os.fdopen(fd, "w") as fh:
             fh.write(diff)
 
         # Changed-file list with per-file +/- counts (including omitted
