@@ -138,6 +138,28 @@ def trim_preamble(review):
     return review[i:] if i > 0 else review
 
 
+def fix_diff_fences(review):
+    # A diff block whose content itself contains ``` lines (e.g. context
+    # lines from a patch touching fenced examples) breaks out of a
+    # 3-backtick fence: CommonMark allows up to 3 leading spaces, so a
+    # context line " ```" closes the block early and the intended
+    # closer opens a new one swallowing following prose. Re-wrap diff
+    # blocks in 4-backtick fences, which inner 3-backtick lines cannot
+    # close.
+    out = []
+    in_diff = False
+    for line in review.splitlines():
+        if not in_diff and line.strip() == "```diff":
+            out.append("````diff")
+            in_diff = True
+        elif in_diff and line == "```":
+            out.append("````")
+            in_diff = False
+        else:
+            out.append(line)
+    return "\n".join(out)
+
+
 def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, triggerer):
     tmp = tempfile.mkdtemp(prefix="review-", dir=WORKSPACE)
     try:
@@ -250,7 +272,7 @@ unreadable."""
         finally:
             stop.set()
             hb.join(timeout=5)
-        review = trim_preamble(review)
+        review = fix_diff_fences(trim_preamble(review))
         if not review:
             review = "🤖 Review failed to run — see reviewer guest journal for details."
         log(f"posting review ({len(review)} chars) to {repo}#{pr_number}")
