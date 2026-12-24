@@ -55,6 +55,9 @@ in
       '';
     };
   };
+
+  networking.firewall.allowedTCPPorts = [ 80 443 ];
+
   age.secrets.caddy-env = {
     file = ../secrets/caddy-env.age;
   };
