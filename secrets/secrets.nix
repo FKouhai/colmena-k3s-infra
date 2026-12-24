@@ -41,4 +41,22 @@ in
     pq.worker05
     pq.franky
   ];
+  # OpenCode provider key env (OPENCODE_API_KEY=...) for reviewer guest.
+  # pq.reviewer added after first-boot identity generation + rekey.
+  "opencode-env.age".publicKeys = [
+    pq.reviewer
+    pq.franky
+  ];
+  "opencode-server-password.age".publicKeys = [
+    pq.reviewer
+    pq.franky
+  ];
+  "opencode-webhook-secret.age".publicKeys = [
+    pq.reviewer
+    pq.franky
+  ];
+  "opencode-gitea-token.age".publicKeys = [
+    pq.reviewer
+    pq.franky
+  ];
 }
