@@ -12,11 +12,15 @@
     ../modules/postgresql.nix
     ../modules/caddy.nix
     ../modules/seaweed.nix
-    ../modules/alloy.nix
-    ../modules/node-exporter.nix
+    ../modules/observability
   ];
 
   networking.hostName = "copernico";
+  observability = {
+    alloy.enable = true;
+    nodeExporter.enable = true;
+    smartmon.enable = true;
+  };
 
   # common.nix enables NetworkManager, but a hypervisor host is better served
   # by systemd-networkd for reliable bridge + tap interface management.
