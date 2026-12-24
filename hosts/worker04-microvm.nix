@@ -4,9 +4,14 @@
   imports = [
     ../modules/common.nix
     ../modules/microvm-guest.nix
-    ../modules/k3s-agent.nix
+    ../modules/k3s
     agenix.nixosModules.default
   ];
+
+  cluster.k3s = {
+    enable = true;
+    role = "worker";
+  };
 
   networking.hostName = "worker04";
 

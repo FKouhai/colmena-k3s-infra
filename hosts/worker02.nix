@@ -10,8 +10,13 @@
     ./worker02-hardware-configuration.nix
     ../modules/common.nix
     ../modules/hardware-arm.nix
-    ../modules/k3s-agent.nix
+    ../modules/k3s
   ];
+
+  cluster.k3s = {
+    enable = true;
+    role = "worker";
+  };
 
   networking.hostName = "worker02";
   networking.interfaces.end0.useDHCP = false;

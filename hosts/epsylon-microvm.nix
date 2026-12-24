@@ -4,9 +4,14 @@
   imports = [
     ../modules/common.nix
     ../modules/microvm-guest.nix
-    ../modules/k3s-agent.nix
+    ../modules/k3s
     agenix.nixosModules.default
   ];
+
+  cluster.k3s = {
+    enable = true;
+    role = "worker";
+  };
 
   networking.hostName = "epsylon";
 
@@ -18,7 +23,7 @@
     interface = "eth0";
   };
 
-  # Agent now: joins worker05 (.101) via the shared k3s-agent module.
+  # Worker role: joins worker05 (.101) via cluster.k3s (modules/k3s).
 
   # microvm.nix uses eth0 for the first virtio-net interface
   networking.interfaces.eth0.useDHCP = false;

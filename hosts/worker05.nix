@@ -10,8 +10,13 @@
     ./worker05-hardware-configuration.nix
     ../modules/common.nix
     ../modules/hardware-arm.nix
-    ../modules/k3s-server.nix
+    ../modules/k3s
   ];
+
+  cluster.k3s = {
+    enable = true;
+    role = "master";
+  };
 
   networking.hostName = "worker05";
   networking.interfaces.end0.useDHCP = false;
