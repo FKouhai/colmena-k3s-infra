@@ -23,13 +23,16 @@
     }
   ];
 
-  systemd.tmpfiles.rules = [
-    "d /var/lib/ssh 0700 root root -"
-    "d /var/lib/age 0700 root root -"
-  ];
+  systemd = {
+    tmpfiles.rules = [
+      "d /var/lib/ssh 0700 root root -"
+      "d /var/lib/age 0700 root root -"
+    ];
 
-  systemd.services.sshd = {
-    after = [ "var.mount" ];
-    wants = [ "var.mount" ];
+    services.sshd = {
+      after = [ "var.mount" ];
+      wants = [ "var.mount" ];
+    };
   };
+
 }
