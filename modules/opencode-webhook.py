@@ -14,8 +14,8 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
+import time
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -52,7 +52,8 @@ def api(method, path, body=None, accept="application/json"):
         },
     )
     with urllib.request.urlopen(req, timeout=60) as resp:
-        return resp.read().decode()
+        # errors="replace": .diff payloads can carry binary hunks (.age files)
+        return resp.read().decode("utf-8", errors="replace")
 
 
 def git(args, cwd=None):
@@ -62,9 +63,59 @@ def git(args, cwd=None):
         + ")\"; }; f"
     )
     cmd = ["git", "-c", f"credential.helper={helper}", *args]
-    log("run:", " ".join(a if i == 0 else a for i, a in enumerate(cmd[:6])), "...")
+    log("run:", " ".join(cmd[:6]), "...")
     subprocess.run(cmd, cwd=cwd, check=True, capture_output=True,
                    env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=300)
+
+
+def filter_diff(diff):
+    # Drop hunks the model cannot meaningfully review (encrypted age
+    # secrets, binary files, unreadable/invalid content); leave a marker
+    # so the change is still visible and the rest of the diff is kept.
+    out = []
+    for section in re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE):
+        m = re.match(r"diff --git a/\S+ b/(\S+)", section)
+        path = m.group(1) if m else "?"
+        if m and path.endswith(".age"):
+            out.append(f"[diff omitted: encrypted file {path}]\n")
+        elif "\nBinary files " in section or "\nGIT binary patch" in section:
+            out.append(f"[diff omitted: binary file {path}]\n")
+        elif section.count("\ufffd") > 10:
+            out.append(f"[diff omitted: unreadable content in {path}]\n")
+        else:
+            out.append(section)
+    return "".join(out)
+
+
+def neutralize_unreadable(root):
+    # Same idea for the checkout itself: replace .age/binary files with a
+    # marker so read/grep during the review don't choke on them. Readable
+    # files (including non-UTF-8 text without NUL bytes) are untouched,
+    # and the review continues regardless.
+    count = 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        if ".git" in dirnames:
+            dirnames.remove(".git")
+        for name in filenames:
+            p = os.path.join(dirpath, name)
+            if os.path.islink(p):
+                continue
+            try:
+                with open(p, "rb") as fh:
+                    head = fh.read(8192)
+            except OSError:
+                continue
+            if name.endswith(".age") or b"\x00" in head:
+                try:
+                    with open(p, "w") as fh:
+                        fh.write(f"[omitted: encrypted/binary file "
+                                 f"{os.path.relpath(p, root)}]\n")
+                    count += 1
+                except OSError:
+                    pass
+    if count:
+        log(f"neutralized {count} encrypted/binary file(s) in checkout")
+    return count
 
 
 def truncate(s, limit=60000):
@@ -77,6 +128,15 @@ def truncate(s, limit=60000):
 
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
+HEARTBEAT_SECONDS = 60
+
+
+def trim_preamble(review):
+    # `opencode run` (default format) prefixes narration/progress lines;
+    # the review proper starts at the verdict line.
+    i = review.find("**Verdict:")
+    return review[i:] if i > 0 else review
+
 
 def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, triggerer):
     tmp = tempfile.mkdtemp(prefix="review-", dir=WORKSPACE)
@@ -86,31 +146,43 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
         git(["fetch", "--quiet", "origin", f"pull/{pr_number}/head"], cwd=tmp)
         git(["checkout", "--quiet", "FETCH_HEAD"], cwd=tmp)
 
-        # Strip project opencode config: a PR-supplied opencode.json could
-        # re-grant shell/tools (project rules append after global ones).
-        # Skills are kept; the run's permissions come from OPENCODE_CONFIG.
-        for cfg in ("opencode.json", "opencode.jsonc",
-                    ".opencode/opencode.json", ".opencode/opencode.jsonc"):
+        # Allowlist sandboxing: delete the checkout's entire .opencode/
+        # tree (project config, agents/commands, plugins/tools, and any
+        # PR-supplied skill) so nothing executable or instructional from
+        # PR head can load; only the trusted skill is injected below.
+        # Root-level opencode.json* (outside .opencode/) is removed too.
+        # The run's permissions come from OPENCODE_CONFIG regardless.
+        opencode_dir = os.path.join(tmp, ".opencode")
+        if os.path.isdir(opencode_dir):
+            shutil.rmtree(opencode_dir)
+            log("removed .opencode/ tree from checkout (allowlist)")
+        for cfg in ("opencode.json", "opencode.jsonc"):
             p = os.path.join(tmp, cfg)
             if os.path.exists(p):
                 os.remove(p)
                 log("stripped project config:", cfg)
-        for d in ("agents", "commands", "plugins", "agent", "command"):
-            p = os.path.join(tmp, ".opencode", d)
-            if os.path.isdir(p):
-                shutil.rmtree(p)
-                log("stripped .opencode/" + d)
 
-        # Default review skill if the repo doesn't ship its own.
+        # Always inject the trusted default skill (never the PR's own).
         skill_src = os.environ.get(
             "SKILL_SOURCE", "/etc/opencode-webhook/skills/code-review/SKILL.md")
         skill_dst = os.path.join(tmp, ".opencode", "skills", "code-review", "SKILL.md")
-        if not os.path.exists(skill_dst) and os.path.exists(skill_src):
+        if os.path.exists(skill_src):
             os.makedirs(os.path.dirname(skill_dst), exist_ok=True)
             shutil.copyfile(skill_src, skill_dst)
-            log("injected default code-review skill")
+            log("injected trusted code-review skill")
 
-        diff = api("GET", f"/repos/{repo}/pulls/{pr_number}.diff", accept="text/diff")
+        neutralize_unreadable(tmp)
+
+        diff = filter_diff(
+            api("GET", f"/repos/{repo}/pulls/{pr_number}.diff", accept="text/diff"))
+        # Full changed-file list (including omitted/truncated files) so
+        # the model knows the PR's scope even when the diff is cut.
+        changed = []
+        for line in diff.splitlines():
+            m = re.match(r"diff --git a/\S+ b/(\S+)", line) or \
+                re.match(r"\[diff omitted: [^\]]*? (\S+)\]", line)
+            if m:
+                changed.append(m.group(1))
         prompt = f"""You are reviewing pull request #{pr_number} in {repo}.
 
 Title: {title}
@@ -120,22 +192,66 @@ Description:
 
 {f"Reviewer focus (from @{triggerer}): {focus}" if focus else ""}
 
+Changed files ({len(changed)}): {", ".join(changed) if changed else "(none parsed)"}
+
 Diff (truncated if large):
 {truncate(diff)}
 
 Load the `code-review` skill and follow its checklist and output format.
 If no such skill is present, review for correctness, security, and
 operational risk with file:line evidence, grouped by severity.
-You may read files in this checkout for context. Do not edit anything."""
+Review from the diff above first; read files in this checkout only for
+context on changed code. Do not edit anything.
+When you suggest a code change for a finding, show it under that finding
+as a fenced unified diff block (```diff) with a `diff --git a/<path>
+b/<path>` header and enough context to apply with `git apply`; keep
+each diff minimal (only the changed lines). A prose-only fix
+description is not enough when a concrete change exists.
+Encrypted, binary, or otherwise unreadable files are omitted from the
+diff and replaced with a marker in the checkout. Note such paths as not
+reviewable only if relevant, and always continue reviewing every
+readable change — never abort the review because part of the PR is
+unreadable."""
         log(f"running opencode ({MODEL}) for {repo}#{pr_number}")
-        run = subprocess.run(
-            ["opencode", "run", "--model", MODEL, prompt],
-            cwd=tmp, capture_output=True, text=True, timeout=900,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        )
-        review = ANSI.sub("", run.stdout).strip()
-        if run.returncode != 0 or not review:
-            log("opencode failed:", run.returncode, run.stderr[-500:])
+        started = time.monotonic()
+        stop = threading.Event()
+
+        def heartbeat():
+            while not stop.wait(HEARTBEAT_SECONDS):
+                elapsed = int(time.monotonic() - started) // 60
+                try:
+                    api("PATCH", f"/repos/{repo}/issues/comments/{ack_comment_id}",
+                        {"body": f"🤖 Reviewing #{pr_number} on request of "
+                                 f"@{triggerer}… ({elapsed}m elapsed)"})
+                except Exception as e:  # noqa: BLE001 - best effort only
+                    log("heartbeat failed:", repr(e))
+                    return
+
+        hb = threading.Thread(target=heartbeat, daemon=True)
+        hb.start()
+        try:
+            run = subprocess.run(
+                ["opencode", "run", "--model", MODEL, prompt],
+                cwd=tmp, capture_output=True, text=True, errors="replace",
+                timeout=900,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+            )
+            review = ANSI.sub("", run.stdout).strip()
+            if run.returncode != 0:
+                # Keep any partial review output; only an empty review
+                # counts as a failure.
+                log("opencode exited", run.returncode, run.stderr[-500:])
+        except subprocess.TimeoutExpired as e:
+            log("opencode timed out; using partial output if any")
+            out = e.stdout or ""
+            if isinstance(out, bytes):
+                out = out.decode("utf-8", errors="replace")
+            review = ANSI.sub("", out).strip()
+        finally:
+            stop.set()
+            hb.join(timeout=5)
+        review = trim_preamble(review)
+        if not review:
             review = "🤖 Review failed to run — see reviewer guest journal for details."
         log(f"posting review ({len(review)} chars) to {repo}#{pr_number}")
         api("PATCH", f"/repos/{repo}/issues/comments/{ack_comment_id}",

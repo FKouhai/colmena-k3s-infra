@@ -97,6 +97,13 @@ Then findings grouped by severity (Critical, Major, Minor, Nits), each as:
 
 `- path/to/file.ext:42 — <problem>. <Why it matters.> <Suggested fix.>`
 
+When a finding has a concrete code fix, show it directly under that
+finding as a fenced unified diff block (```diff) with a
+`diff --git a/<path> b/<path>` header and enough context to apply with
+`git apply`. Keep each diff minimal (only the changed lines); don't
+reduce a fix to prose when a patch can be shown. Findings without a
+concrete code change need no diff.
+
 End with a **Testing** section: concrete manual verification steps
 (builds, tests, eval commands, applies), or "None suggested" for trivial
 changes.
