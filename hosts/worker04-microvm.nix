@@ -4,6 +4,7 @@
   imports = [
     ../modules/common.nix
     ../modules/microvm-guest.nix
+    ../modules/microvm-x86.nix
     ../modules/k3s
     agenix.nixosModules.default
   ];
@@ -35,8 +36,6 @@
     device = "192.168.0.33:/mnt/user/Babylon";
     fsType = "nfs";
   };
-
-  boot.kernelPackages = pkgs.cachyosKernels."linuxPackages-cachyos-latest-x86_64-v3";
 
   microvm = {
     hypervisor = "qemu";

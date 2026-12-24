@@ -4,6 +4,7 @@
   imports = [
     ../modules/common.nix
     ../modules/microvm-guest.nix
+    ../modules/microvm-x86.nix
     ../modules/k3s
     agenix.nixosModules.default
   ];
@@ -30,8 +31,6 @@
       prefixLength = 24;
     }
   ];
-
-  boot.kernelPackages = pkgs.cachyosKernels."linuxPackages-cachyos-latest-x86_64-v3";
 
   microvm = {
     hypervisor = "qemu";
