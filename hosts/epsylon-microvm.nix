@@ -3,74 +3,23 @@
 {
   imports = [
     ../modules/common.nix
-    ../modules/microvm-guest.nix
-    ../modules/microvm-x86.nix
+    ../modules/microvm
     ../modules/k3s
-    agenix.nixosModules.default
   ];
+
+  networking.hostName = "epsylon";
+
+  microvmGuest = {
+    enable = true;
+    ipv4 = "192.168.0.106";
+    mac = "02:00:00:00:00:01";
+    mem = 6144;
+    nasMount.enable = true;
+  };
 
   cluster.k3s = {
     enable = true;
     role = "worker";
-  };
-
-  networking.hostName = "epsylon";
-
-  networking.networkmanager.enable = lib.mkForce false;
-  networking.useNetworkd = true;
-  networking.usePredictableInterfaceNames = false;
-  networking.defaultGateway = lib.mkForce {
-    address = "192.168.0.1";
-    interface = "eth0";
-  };
-
-  # Worker role: joins worker05 (.101) via cluster.k3s (modules/k3s).
-
-  # microvm.nix uses eth0 for the first virtio-net interface
-  networking.interfaces.eth0.useDHCP = false;
-  networking.interfaces.eth0.ipv4.addresses = [
-    {
-      address = "192.168.0.106";
-      prefixLength = 24;
-    }
-  ];
-
-  fileSystems."/mnt/NAS" = {
-    device = "192.168.0.33:/mnt/user/Babylon";
-    fsType = "nfs";
-  };
-
-  microvm = {
-    hypervisor = "qemu";
-    mem = 6144;  # 6 GiB — matches previous Harvester allocation
-    vcpu = 4;
-
-    interfaces = [
-      {
-        type = "tap";
-        id = "tap-epsylon";
-        mac = "02:00:00:00:00:01";
-      }
-    ];
-
-    # Share the host nix store read-only; microvm.nix overlays a writable
-    # tmpfs layer so the VM sees a normal /nix/store.
-    shares = [
-      {
-        tag = "ro-store";
-        source = "/nix/store";
-        mountPoint = "/nix/.ro-store";
-      }
-    ];
-    writableStoreOverlay = "/var/nix-rw-store";
-
-    volumes = [
-      {
-        image = "epsylon-var.img";
-        mountPoint = "/var";
-        size = 122880; # 120 GiB — etcd, k3s state, containerd cache, nix overlay
-      }
-    ];
   };
 
   system.stateVersion = "24.11";
