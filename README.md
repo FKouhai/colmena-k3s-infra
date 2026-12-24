@@ -102,10 +102,14 @@ To re-key after adding a new node, update `secrets/secrets.nix` with the node's 
 cd secrets && agenix --rekey
 ```
 
-For fresh microvms, run `ssh-keyscan` after first boot to get the new host key before rekeying:
+MicroVM guests generate their post-quantum age identity on first boot
+(`pq-identity` service in `modules/microvm/guest.nix`; pubkey at
+`/var/lib/age/pq-identity.pub`). Harvest it, add the guest to
+`secrets/keys.nix`, create the guest's `.age` files, then rekey and rebuild:
 
 ```bash
-ssh-keyscan -t ed25519 <ip>
+scp nixos@<guest-ip>:/var/lib/age/pq-identity.pub .   # add contents to keys.nix as pq.<guest>
+cd secrets && agenix --rekey
 ```
 
 ## Networking
