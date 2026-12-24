@@ -86,27 +86,15 @@
           specialArgs = { inherit lib agenix; };
         };
 
-        epsylon = {
-          imports = [
-            microvm.nixosModules.microvm
-            ./hosts/epsylon-microvm.nix
-            agenix.nixosModules.default
-          ]
-          ++ microvmLogd;
-          deployment = {
-            targetHost = "192.168.0.106";
-            targetUser = "nixos";
-            tags = [ "masters" ];
-            buildOnTarget = true;
-          };
-        };
-
         worker05 = mkNode {
           hostname = "worker05";
           ip = "192.168.0.101";
           hostConfig = ./hosts/worker05.nix;
           hardwareConfig = ./hosts/worker05-hardware-configuration.nix;
-          tags = [ "workers" "arm" ];
+          tags = [
+            "workers"
+            "arm"
+          ];
           buildOnTarget = true;
         };
 
@@ -119,7 +107,10 @@
           deployment = {
             targetHost = "192.168.0.102";
             targetUser = "nixos";
-            tags = [ "workers" "arm" ];
+            tags = [
+              "workers"
+              "arm"
+            ];
             buildOnTarget = true;
           };
         };
@@ -133,64 +124,42 @@
           deployment = {
             targetHost = "192.168.0.103";
             targetUser = "nixos";
-            tags = [ "workers" "arm" ];
+            tags = [
+              "workers"
+              "arm"
+            ];
             buildOnTarget = true;
           };
         };
 
-        worker03 = {
+        copernico = {
           imports = [
-            microvm.nixosModules.microvm
-            ./hosts/worker03-microvm.nix
+            aphelion.nixosModules.aphelion-agent
+            microvm.nixosModules.host
+            disko.nixosModules.disko
             agenix.nixosModules.default
-          ]
-          ++ microvmLogd;
+            ./hosts/copernico.nix
+            ./hosts/copernico-disk.nix
+            # Inject aphelion-logd into each VM definition so the image built
+            # by copernico also carries the daemon.
+            {
+              microvm.vms = {
+                epsylon.config.imports = microvmLogd;
+                worker03.config.imports = microvmLogd;
+                worker04.config.imports = microvmLogd;
+              };
+            }
+          ];
           deployment = {
-            targetHost = "192.168.0.104";
+            targetHost = "192.168.0.19";
             targetUser = "nixos";
-            tags = [ "workers" ];
-            buildOnTarget = true;
-          };
-        };
-
-        worker04 = {
-          imports = [
-            microvm.nixosModules.microvm
-            ./hosts/worker04-microvm.nix
-            agenix.nixosModules.default
-          ]
-          ++ microvmLogd;
-          deployment = {
-            targetHost = "192.168.0.105";
-            targetUser = "nixos";
-            tags = [ "workers" ];
+            tags = [ "hypervisor" ];
             buildOnTarget = true;
           };
         };
       };
 
       colmenaHive = colmena.lib.makeHive self.outputs.colmena;
-
-      nixosConfigurations.copernico = nixpkgs.lib.nixosSystem {
-        specialArgs = { inherit agenix; };
-        modules = [
-          { nixpkgs.hostPlatform = "x86_64-linux"; }
-          { nixpkgs.overlays = [ nix-cachyos-kernel.overlays.default ]; }
-          aphelion.nixosModules.aphelion-agent
-          microvm.nixosModules.host
-          disko.nixosModules.disko
-          agenix.nixosModules.default
-          ./hosts/copernico.nix
-          ./hosts/copernico-disk.nix
-          # Inject aphelion-logd into each VM definition so the image built
-          # by copernico also carries the daemon.
-          {
-            microvm.vms.epsylon.config.imports = microvmLogd;
-            microvm.vms.worker03.config.imports = microvmLogd;
-            microvm.vms.worker04.config.imports = microvmLogd;
-          }
-        ];
-      };
 
       devShells.x86_64-linux.default =
         let
