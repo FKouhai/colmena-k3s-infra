@@ -60,16 +60,33 @@ def api(method, path, body=None, accept="application/json"):
         return resp.read().decode("utf-8", errors="replace")
 
 
-def api_stream_diff(path, out_fh):
+MAX_DIFF_BYTES = 32 * 1024 * 1024
+
+
+class DiffTooLarge(Exception):
+    pass
+
+
+def _write_capped(src, out_fh, limit):
+    total = 0
+    while True:
+        chunk = src.read(65536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > limit:
+            raise DiffTooLarge(total)
+        out_fh.write(chunk)
+    return total
+
+
+def api_stream_diff(path, out_fh, limit=MAX_DIFF_BYTES):
     # Stream a (potentially large) diff response to disk in chunks
-    # instead of materializing it in memory.
+    # instead of materializing it in memory; enforce limit while
+    # streaming so an oversized diff never reaches disk in full.
     with urllib.request.urlopen(_request("GET", path, accept="text/diff"),
                                 timeout=60) as resp:
-        while True:
-            chunk = resp.read(65536)
-            if not chunk:
-                break
-            out_fh.write(chunk)
+        _write_capped(resp, out_fh, limit)
 
 
 def _git_cmd(args):
@@ -89,18 +106,25 @@ def git(args, cwd=None):
     return r.stdout.decode("utf-8", errors="replace")
 
 
-def git_stream(args, cwd, out_fh):
-    # Stream git stdout (a potentially large diff) straight to a file
-    # instead of capturing it in memory.
+def git_stream(args, cwd, out_fh, limit=MAX_DIFF_BYTES):
+    # Stream git stdout (a potentially large diff) to a file instead
+    # of capturing it in memory, enforcing limit while streaming:
+    # on DiffTooLarge the child is killed and the partial file holds
+    # at most `limit` bytes.
     cmd = _git_cmd(args)
     log("run:", " ".join(cmd[:6]), "...")
-    r = subprocess.run(cmd, cwd=cwd, stdout=out_fh, stderr=subprocess.PIPE,
-                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=300)
-    if r.returncode != 0:
-        raise subprocess.CalledProcessError(r.returncode, cmd, stderr=r.stderr)
-
-
-MAX_DIFF_BYTES = 32 * 1024 * 1024
+    proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+    try:
+        _write_capped(proc.stdout, out_fh, limit)
+    except BaseException:
+        proc.kill()
+        proc.wait()
+        raise
+    rc = proc.wait(timeout=300)
+    if rc != 0:
+        raise subprocess.CalledProcessError(rc, cmd, stderr=proc.stderr.read())
 
 
 def create_exclusive(path):
@@ -327,6 +351,8 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
         raw_path = os.path.join(tmp, ".review-raw.diff")
         review_path = os.path.join(tmp, "review.diff")
         shortstat = ""
+        oversized = False
+        changed = None
         try:
             head_sha = git(["rev-parse", "HEAD"], cwd=tmp).strip()
             base_ref = json.loads(
@@ -336,37 +362,69 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
             git(["fetch", "--quiet", "origin", f"refs/heads/{base_ref}"], cwd=tmp)
             base_sha = git(["rev-parse", "FETCH_HEAD"], cwd=tmp).strip()
             rng = f"{base_sha}...{head_sha}"
-            with os.fdopen(create_exclusive(raw_path), "wb") as fh:
-                git_stream(["diff", rng], tmp, fh)
-            log(f"local diff {rng[:12]}...{rng[-12:]} "
-                f"({os.path.getsize(raw_path)} bytes, streamed)")
             try:
-                shortstat = git(["diff", "--shortstat", rng], cwd=tmp).strip()
-            except Exception:  # noqa: BLE001 - stat is best effort
-                shortstat = ""
+                with os.fdopen(create_exclusive(raw_path), "wb") as fh:
+                    git_stream(["diff", rng], tmp, fh)
+            except DiffTooLarge:
+                # Cap enforced while streaming: the partial raw file
+                # holds at most MAX_DIFF_BYTES. Treat as the oversized
+                # state (not a generic failure triggering API fallback,
+                # which would stream the same huge diff again).
+                oversized = True
+                log(f"local diff exceeds {MAX_DIFF_BYTES} byte cap while streaming")
+            if oversized:
+                # Derive the file list/stat from the fetched SHAs rather
+                # than scanning the truncated raw diff.
+                try:
+                    shortstat = git(["diff", "--shortstat", rng], cwd=tmp).strip()
+                except Exception:  # noqa: BLE001 - stat is best effort
+                    shortstat = ""
+                try:
+                    changed = [l.strip() for l in
+                               git(["diff", "--name-only", rng], cwd=tmp).splitlines()
+                               if l.strip()]
+                except Exception:  # noqa: BLE001 - fall back to header scan
+                    changed = scan_changed_paths(raw_path)
+            else:
+                log(f"local diff {rng[:12]}...{rng[-12:]} "
+                    f"({os.path.getsize(raw_path)} bytes, streamed)")
+                try:
+                    shortstat = git(["diff", "--shortstat", rng], cwd=tmp).strip()
+                except Exception:  # noqa: BLE001 - stat is best effort
+                    shortstat = ""
         except Exception as e:  # noqa: BLE001 - fall back to API diff
             log("local diff failed, falling back to API diff:", repr(e))
-            with os.fdopen(create_exclusive(raw_path), "wb") as fh:
-                api_stream_diff(f"/repos/{repo}/pulls/{pr_number}.diff", fh)
-        try:
-            if os.path.getsize(raw_path) > MAX_DIFF_BYTES:
+            try:
+                with os.fdopen(create_exclusive(raw_path), "wb") as fh:
+                    api_stream_diff(f"/repos/{repo}/pulls/{pr_number}.diff", fh)
+            except DiffTooLarge:
+                oversized = True
                 changed = scan_changed_paths(raw_path)
-                with os.fdopen(create_exclusive(review_path), "w") as fh:
+        try:
+            if oversized:
+                if changed is None:
+                    changed = scan_changed_paths(raw_path)
+                with os.fdopen(create_exclusive(review_path), "w",
+                               encoding="utf-8") as fh:
                     if shortstat:
                         fh.write(shortstat + "\n\n")
+                    else:
+                        fh.write("[diff exceeds size cap; file list may be "
+                                 "incomplete]\n\n")
                     for p in changed:
                         fh.write(f"[diff omitted: large diff (size cap) {p}"
                                  " — read this file in the checkout]\n")
-                log(f"diff exceeds {MAX_DIFF_BYTES} byte cap; "
-                    "wrote shortstat + markers instead")
+                log("wrote shortstat + markers instead of oversized diff")
             else:
                 with os.fdopen(create_exclusive(review_path), "wb") as fh:
                     changed = filter_diff_file(raw_path, fh)
         finally:
             try:
                 os.unlink(raw_path)
-            except OSError:
-                pass
+            except OSError as e:
+                # The unfiltered raw diff would remain readable in the
+                # checkout; make any such leak visible in the journal.
+                log("warning: could not remove raw diff temp file:", repr(e))
         prompt = f"""You are reviewing pull request #{pr_number} in {repo}.
 
 Title: {title}
