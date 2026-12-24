@@ -64,8 +64,9 @@ def git(args, cwd=None):
     )
     cmd = ["git", "-c", f"credential.helper={helper}", *args]
     log("run:", " ".join(cmd[:6]), "...")
-    subprocess.run(cmd, cwd=cwd, check=True, capture_output=True,
-                   env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=300)
+    r = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=300)
+    return r.stdout.decode("utf-8", errors="replace")
 
 
 def filter_diff(diff):
@@ -195,16 +196,42 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
 
         neutralize_unreadable(tmp)
 
-        diff = filter_diff(
-            api("GET", f"/repos/{repo}/pulls/{pr_number}.diff", accept="text/diff"))
-        # Full changed-file list (including omitted/truncated files) so
-        # the model knows the PR's scope even when the diff is cut.
+        # Compare base branch vs PR head locally in the checkout and
+        # write the filtered diff to review.diff for the model to read
+        # in sections, instead of injecting (and truncating) the whole
+        # diff into the prompt. Falls back to the API diff on failure.
+        try:
+            head_sha = git(["rev-parse", "HEAD"], cwd=tmp).strip()
+            base_ref = json.loads(
+                api("GET", f"/repos/{repo}/pulls/{pr_number}"))["base"]["ref"]
+            git(["fetch", "--quiet", "origin", base_ref], cwd=tmp)
+            base_sha = git(["rev-parse", "FETCH_HEAD"], cwd=tmp).strip()
+            rng = f"{base_sha}...{head_sha}"
+            diff = git(["diff", rng], cwd=tmp)
+            log(f"local diff {rng[:12]}...{rng[-12:]} ({len(diff)} chars)")
+        except Exception as e:  # noqa: BLE001 - fall back to API diff
+            log("local diff failed, falling back to API diff:", repr(e))
+            diff = api("GET", f"/repos/{repo}/pulls/{pr_number}.diff", accept="text/diff")
+        diff = filter_diff(diff)
+        with open(os.path.join(tmp, "review.diff"), "w") as fh:
+            fh.write(diff)
+
+        # Changed-file list with per-file +/- counts (including omitted
+        # files) so the model knows the PR's scope even for files it
+        # must open individually.
         changed = []
-        for line in diff.splitlines():
-            m = re.match(r"diff --git a/\S+ b/(\S+)", line) or \
-                re.match(r"\[diff omitted: [^\]]*? (\S+)\]", line)
-            if m:
-                changed.append(m.group(1))
+        for section in re.split(r"(?=^(?:diff --git |\[diff omitted: ))",
+                                diff, flags=re.MULTILINE):
+            m = re.match(r"diff --git a/\S+ b/(\S+)", section) or \
+                re.match(r"\[diff omitted: [^\]]*? (\S+)\]", section)
+            if not m:
+                continue
+            plus = sum(1 for l in section.splitlines()
+                       if l.startswith("+") and not l.startswith("+++"))
+            minus = sum(1 for l in section.splitlines()
+                        if l.startswith("-") and not l.startswith("---"))
+            changed.append(f"{m.group(1)} (+{plus}/-{minus})"
+                           if plus or minus else m.group(1))
         prompt = f"""You are reviewing pull request #{pr_number} in {repo}.
 
 Title: {title}
@@ -216,13 +243,16 @@ Description:
 
 Changed files ({len(changed)}): {", ".join(changed) if changed else "(none parsed)"}
 
-Diff (truncated if large):
-{truncate(diff)}
+The diff between the base branch and PR head was computed locally in
+this checkout and written to `review.diff` at the repository root.
+Read `review.diff` fully, in sections if needed, before reviewing —
+do not review from the file list alone. The changed files themselves
+are checked out at PR head; read them locally for context.
 
 Load the `code-review` skill and follow its checklist and output format.
 If no such skill is present, review for correctness, security, and
 operational risk with file:line evidence, grouped by severity.
-Review from the diff above first; read files in this checkout only for
+Review from `review.diff` first; read files in this checkout only for
 context on changed code. Do not edit anything.
 When you suggest a code change for a finding, show it under that finding
 as a fenced unified diff block (```diff) with a `diff --git a/<path>
