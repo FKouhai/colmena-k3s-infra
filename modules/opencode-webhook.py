@@ -7,6 +7,7 @@ Config via environment (set by the NixOS module):
   WEBHOOK_BIND, WEBHOOK_PORT, WEBHOOK_SECRET_FILE, GITEA_TOKEN_FILE,
   GITEA_API_BASE, BOT_USERNAME, MODEL, TRIGGER, WORKSPACE_DIR
 """
+import codecs
 import hashlib
 import hmac
 import json
@@ -39,9 +40,9 @@ def log(*args):
     print("[opencode-webhook]", *args, flush=True)
 
 
-def api(method, path, body=None, accept="application/json"):
+def _request(method, path, body=None, accept="application/json"):
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(
+    return urllib.request.Request(
         API_BASE + path,
         data=data,
         method=method,
@@ -51,41 +52,160 @@ def api(method, path, body=None, accept="application/json"):
             "Content-Type": "application/json",
         },
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
+
+
+def api(method, path, body=None, accept="application/json"):
+    with urllib.request.urlopen(_request(method, path, body, accept), timeout=60) as resp:
         # errors="replace": .diff payloads can carry binary hunks (.age files)
         return resp.read().decode("utf-8", errors="replace")
 
 
-def git(args, cwd=None):
+def api_stream_diff(path, out_fh):
+    # Stream a (potentially large) diff response to disk in chunks
+    # instead of materializing it in memory.
+    with urllib.request.urlopen(_request("GET", path, accept="text/diff"),
+                                timeout=60) as resp:
+        while True:
+            chunk = resp.read(65536)
+            if not chunk:
+                break
+            out_fh.write(chunk)
+
+
+def _git_cmd(args):
     helper = (
         "!f() { echo username=x-token-auth; echo \"password=$(cat "
         + TOKEN_FILE
         + ")\"; }; f"
     )
-    cmd = ["git", "-c", f"credential.helper={helper}", *args]
+    return ["git", "-c", f"credential.helper={helper}", *args]
+
+
+def git(args, cwd=None):
+    cmd = _git_cmd(args)
     log("run:", " ".join(cmd[:6]), "...")
     r = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True,
                        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=300)
     return r.stdout.decode("utf-8", errors="replace")
 
 
-def filter_diff(diff):
-    # Drop hunks the model cannot meaningfully review (encrypted age
-    # secrets, binary files, unreadable/invalid content); leave a marker
-    # so the change is still visible and the rest of the diff is kept.
-    out = []
-    for section in re.split(r"(?=^diff --git )", diff, flags=re.MULTILINE):
-        m = re.match(r"diff --git a/\S+ b/(\S+)", section)
-        path = m.group(1) if m else "?"
-        if m and path.endswith(".age"):
-            out.append(f"[diff omitted: encrypted file {path}]\n")
-        elif "\nBinary files " in section or "\nGIT binary patch" in section:
-            out.append(f"[diff omitted: binary file {path}]\n")
-        elif section.count("\ufffd") > 10:
-            out.append(f"[diff omitted: unreadable content in {path}]\n")
+def git_stream(args, cwd, out_fh):
+    # Stream git stdout (a potentially large diff) straight to a file
+    # instead of capturing it in memory.
+    cmd = _git_cmd(args)
+    log("run:", " ".join(cmd[:6]), "...")
+    r = subprocess.run(cmd, cwd=cwd, stdout=out_fh, stderr=subprocess.PIPE,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, timeout=300)
+    if r.returncode != 0:
+        raise subprocess.CalledProcessError(r.returncode, cmd, stderr=r.stderr)
+
+
+MAX_DIFF_BYTES = 32 * 1024 * 1024
+
+
+def create_exclusive(path):
+    # PR head may contain path as a symlink (open() would follow it
+    # outside the checkout) or as a directory; remove the PR-supplied
+    # path first so creation neither escapes tmp nor aborts.
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    elif os.path.lexists(path):
+        os.unlink(path)
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+
+
+def iter_text_lines(fh):
+    # Decode incrementally in bounded chunks and yield lines, so memory
+    # stays bounded even for pathological files. A (newline-less) line
+    # longer than 1 MiB is yielded in pieces.
+    decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+    tail = ""
+    while True:
+        chunk = fh.read(65536)
+        if not chunk:
+            break
+        tail += decoder.decode(chunk)
+        while "\n" in tail:
+            line, tail = tail.split("\n", 1)
+            yield line + "\n"
+        if len(tail) > 1048576:
+            yield tail
+            tail = ""
+    tail += decoder.decode(b"", final=True)
+    if tail:
+        yield tail
+
+
+def filter_diff_file(raw_path, out_fh):
+    # Stream-filter a raw diff file into out_fh (binary), dropping
+    # sections the model cannot meaningfully review (encrypted .age,
+    # binary, unreadable content) in favor of markers, and return the
+    # changed-file list with per-file +/- counts. Sections are written
+    # tentatively and rolled back via truncate() if they turn out
+    # binary/unreadable, so only one line is held in memory at a time.
+    changed = []
+    sec = None  # [path, start_offset, plus, minus, repl, omitted]
+
+    def finish():
+        nonlocal sec
+        if sec is None:
+            return
+        path, _start, plus, minus, _repl, omitted = sec
+        if omitted:
+            changed.append(path)
+        elif plus or minus:
+            changed.append(f"{path} (+{plus}/-{minus})")
         else:
-            out.append(section)
-    return "".join(out)
+            changed.append(path)
+        sec = None
+
+    def omit(marker):
+        out_fh.seek(sec[1])
+        out_fh.truncate()
+        out_fh.write(marker.encode())
+        sec[5] = True
+
+    with open(raw_path, "rb") as fh:
+        for line in iter_text_lines(fh):
+            m = re.match(r"diff --git a/\S+ b/(\S+)", line)
+            if m:
+                finish()
+                sec = [m.group(1), out_fh.tell(), 0, 0, 0, False]
+                if sec[0].endswith(".age"):
+                    out_fh.write(f"[diff omitted: encrypted file {sec[0]}]\n".encode())
+                    sec[5] = True
+                else:
+                    out_fh.write(line.encode())
+                continue
+            if sec is None:
+                out_fh.write(line.encode())
+                continue
+            if sec[5]:
+                continue
+            if line.startswith("Binary files ") or line.startswith("GIT binary patch"):
+                omit(f"[diff omitted: binary file {sec[0]}]\n")
+                continue
+            sec[4] += line.count("\ufffd")
+            if sec[4] > 10:
+                omit(f"[diff omitted: unreadable content in {sec[0]}]\n")
+                continue
+            if line.startswith("+") and not line.startswith("+++"):
+                sec[2] += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                sec[3] += 1
+            out_fh.write(line.encode())
+    finish()
+    return changed
+
+
+def scan_changed_paths(raw_path):
+    paths = []
+    with open(raw_path, "rb") as fh:
+        for line in iter_text_lines(fh):
+            m = re.match(r"diff --git a/\S+ b/(\S+)", line)
+            if m:
+                paths.append(m.group(1))
+    return paths
 
 
 def neutralize_unreadable(root):
@@ -199,7 +319,14 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
         # Compare base branch vs PR head locally in the checkout and
         # write the filtered diff to review.diff for the model to read
         # in sections, instead of injecting (and truncating) the whole
-        # diff into the prompt. Falls back to the API diff on failure.
+        # diff into the prompt. The diff is streamed to disk (never
+        # held in memory) and filtered section-by-section from disk;
+        # above MAX_DIFF_BYTES it degrades to --shortstat plus
+        # read-the-file-locally markers. Falls back to the API diff
+        # (also streamed) on local failure.
+        raw_path = os.path.join(tmp, ".review-raw.diff")
+        review_path = os.path.join(tmp, "review.diff")
+        shortstat = ""
         try:
             head_sha = git(["rev-parse", "HEAD"], cwd=tmp).strip()
             base_ref = json.loads(
@@ -209,42 +336,37 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
             git(["fetch", "--quiet", "origin", f"refs/heads/{base_ref}"], cwd=tmp)
             base_sha = git(["rev-parse", "FETCH_HEAD"], cwd=tmp).strip()
             rng = f"{base_sha}...{head_sha}"
-            diff = git(["diff", rng], cwd=tmp)
-            log(f"local diff {rng[:12]}...{rng[-12:]} ({len(diff)} chars)")
+            with os.fdopen(create_exclusive(raw_path), "wb") as fh:
+                git_stream(["diff", rng], tmp, fh)
+            log(f"local diff {rng[:12]}...{rng[-12:]} "
+                f"({os.path.getsize(raw_path)} bytes, streamed)")
+            try:
+                shortstat = git(["diff", "--shortstat", rng], cwd=tmp).strip()
+            except Exception:  # noqa: BLE001 - stat is best effort
+                shortstat = ""
         except Exception as e:  # noqa: BLE001 - fall back to API diff
             log("local diff failed, falling back to API diff:", repr(e))
-            diff = api("GET", f"/repos/{repo}/pulls/{pr_number}.diff", accept="text/diff")
-        diff = filter_diff(diff)
-        # PR head may contain review.diff as a symlink (open() would
-        # follow it outside tmp) or as a directory; remove the
-        # PR-supplied path first so the write neither escapes tmp nor
-        # aborts the review.
-        review_path = os.path.join(tmp, "review.diff")
-        if os.path.isdir(review_path) and not os.path.islink(review_path):
-            shutil.rmtree(review_path)
-        elif os.path.lexists(review_path):
-            os.unlink(review_path)
-        fd = os.open(review_path,
-                     os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
-        with os.fdopen(fd, "w") as fh:
-            fh.write(diff)
-
-        # Changed-file list with per-file +/- counts (including omitted
-        # files) so the model knows the PR's scope even for files it
-        # must open individually.
-        changed = []
-        for section in re.split(r"(?=^(?:diff --git |\[diff omitted: ))",
-                                diff, flags=re.MULTILINE):
-            m = re.match(r"diff --git a/\S+ b/(\S+)", section) or \
-                re.match(r"\[diff omitted: [^\]]*? (\S+)\]", section)
-            if not m:
-                continue
-            plus = sum(1 for l in section.splitlines()
-                       if l.startswith("+") and not l.startswith("+++"))
-            minus = sum(1 for l in section.splitlines()
-                        if l.startswith("-") and not l.startswith("---"))
-            changed.append(f"{m.group(1)} (+{plus}/-{minus})"
-                           if plus or minus else m.group(1))
+            with os.fdopen(create_exclusive(raw_path), "wb") as fh:
+                api_stream_diff(f"/repos/{repo}/pulls/{pr_number}.diff", fh)
+        try:
+            if os.path.getsize(raw_path) > MAX_DIFF_BYTES:
+                changed = scan_changed_paths(raw_path)
+                with os.fdopen(create_exclusive(review_path), "w") as fh:
+                    if shortstat:
+                        fh.write(shortstat + "\n\n")
+                    for p in changed:
+                        fh.write(f"[diff omitted: large diff (size cap) {p}"
+                                 " — read this file in the checkout]\n")
+                log(f"diff exceeds {MAX_DIFF_BYTES} byte cap; "
+                    "wrote shortstat + markers instead")
+            else:
+                with os.fdopen(create_exclusive(review_path), "wb") as fh:
+                    changed = filter_diff_file(raw_path, fh)
+        finally:
+            try:
+                os.unlink(raw_path)
+            except OSError:
+                pass
         prompt = f"""You are reviewing pull request #{pr_number} in {repo}.
 
 Title: {title}
@@ -272,8 +394,8 @@ as a fenced unified diff block (```diff) with a `diff --git a/<path>
 b/<path>` header and enough context to apply with `git apply`; keep
 each diff minimal (only the changed lines). A prose-only fix
 description is not enough when a concrete change exists.
-Encrypted, binary, or otherwise unreadable files are omitted from the
-diff and replaced with a marker in the checkout. Note such paths as not
+Encrypted, binary, unreadable, or oversized diff sections are omitted
+from the diff and replaced with a marker. Note such paths as not
 reviewable only if relevant, and always continue reviewing every
 readable change — never abort the review because part of the PR is
 unreadable."""
