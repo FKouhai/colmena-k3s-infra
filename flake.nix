@@ -106,7 +106,7 @@
           ip = "192.168.0.101";
           hostConfig = ./hosts/worker05.nix;
           hardwareConfig = ./hosts/worker05-hardware-configuration.nix;
-          tags = [ "workers" ];
+          tags = [ "workers" "arm" ];
           buildOnTarget = true;
         };
 
@@ -119,7 +119,7 @@
           deployment = {
             targetHost = "192.168.0.102";
             targetUser = "nixos";
-            tags = [ "workers" ];
+            tags = [ "workers" "arm" ];
             buildOnTarget = true;
           };
         };
@@ -133,7 +133,7 @@
           deployment = {
             targetHost = "192.168.0.103";
             targetUser = "nixos";
-            tags = [ "workers" ];
+            tags = [ "workers" "arm" ];
             buildOnTarget = true;
           };
         };
