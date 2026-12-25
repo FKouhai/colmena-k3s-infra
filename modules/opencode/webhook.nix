@@ -105,7 +105,10 @@ in
       wantedBy = [ "multi-user.target" ];
       after = [ "network-online.target" ];
       wants = [ "network-online.target" ];
-      path = [ pkgs.git pkgs.opencode ];
+      path = [
+        pkgs.git
+        pkgs.opencode
+      ];
       environment = {
         WEBHOOK_BIND = cfg.bind;
         WEBHOOK_PORT = toString cfg.port;

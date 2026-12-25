@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for opencode-webhook.py. Run with:
 
-    python3 modules/test_opencode_webhook.py
+    python3 modules/opencode/test_opencode_webhook.py
 """
 import importlib.util
 import io

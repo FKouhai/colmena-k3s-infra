@@ -10,8 +10,7 @@
   imports = [
     ../../common.nix
     ../default.nix
-    ../../opencode.nix
-    ../../opencode-webhook.nix
+    ../../opencode
   ];
 
   networking.hostName = "reviewer";
@@ -29,7 +28,10 @@
   # Webhook port: only from k3s node IPs (Gitea pods SNAT to node LAN IPs),
   # not LAN-wide. 22 (ssh) + 4096 (opencode server) stay open as usual.
   networking.firewall = {
-    allowedTCPPorts = lib.mkForce [ 22 4096 ];
+    allowedTCPPorts = lib.mkForce [
+      22
+      4096
+    ];
     extraCommands = ''
       nft add rule inet filter input ip saddr { 192.168.0.101, 192.168.0.102, 192.168.0.103, 192.168.0.104, 192.168.0.105, 192.168.0.106 } tcp dport 8090 accept
     '';

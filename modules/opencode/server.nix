@@ -64,13 +64,11 @@ in
         EnvironmentFile = lib.mkIf (cfg.environmentFile != null) [ cfg.environmentFile ];
         StateDirectory = "opencode";
         WorkingDirectory = "/var/lib/opencode";
-        ExecStart = "${
-          pkgs.writeShellScript "opencode-server" ''
-            set -eu
-            export OPENCODE_SERVER_PASSWORD="$(${lib.getExe' pkgs.coreutils "cat"} ${lib.escapeShellArg (toString cfg.passwordFile)})"
-            exec ${pkgs.opencode}/bin/opencode serve --hostname ${cfg.hostname} --port ${toString cfg.port}
-          ''
-        }";
+        ExecStart = "${pkgs.writeShellScript "opencode-server" ''
+          set -eu
+          export OPENCODE_SERVER_PASSWORD="$(${lib.getExe' pkgs.coreutils "cat"} ${lib.escapeShellArg (toString cfg.passwordFile)})"
+          exec ${pkgs.opencode}/bin/opencode serve --hostname ${cfg.hostname} --port ${toString cfg.port}
+        ''}";
         UMask = "0077";
         NoNewPrivileges = true;
         PrivateTmp = true;
