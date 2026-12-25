@@ -79,6 +79,15 @@ class ParseDiffHeaderTests(unittest.TestCase):
         line = 'diff --git "a/caf\\303\\251.txt" b/caf\\303\\251.txt\n'
         self.assertEqual(wh.parse_diff_header(line), "caf\\303\\251.txt")
 
+    def test_quoted_b_after_spaced_a_side(self):
+        line = 'diff --git a/foo b/bar.txt "b/caf\\303\\251.age"\n'
+        self.assertEqual(wh.parse_diff_header(line), "café.age")
+
+    def test_unquoted_rename_prefers_last_separator(self):
+        self.assertEqual(
+            wh.parse_diff_header("diff --git a/foo b/bar.txt b/new.txt\n"),
+            "new.txt")
+
     def test_unquoted_first_quoted_second(self):
         line = 'diff --git a/plain.txt "b/caf\\303\\251.txt"\n'
         self.assertEqual(wh.parse_diff_header(line), "café.txt")

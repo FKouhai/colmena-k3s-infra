@@ -242,7 +242,8 @@ def parse_diff_header(line):
     # special/non-ASCII bytes (`"a/caf\303\251.txt"`), but does NOT
     # quote plain spaces, so unquoted headers must be split on the
     # " b/" separator (preferring a split whose two sides match, the
-    # common non-rename case).
+    # common non-rename case, else the last separator). A quoted
+    # b-side always wins: an unquoted a-side cannot contain its quote.
     if not line.startswith("diff --git "):
         return None
     rest = line[len("diff --git "):].rstrip("\r\n")
@@ -260,10 +261,10 @@ def parse_diff_header(line):
                 break
             cands.append(idx)
             start = idx + 1
-        if qidx >= 0 and (not cands or qidx < cands[0]):
+        if qidx >= 0:
             tok2 = _take_quoted(rest, qidx + 1)[0]
         elif cands:
-            chosen = cands[0]
+            chosen = cands[-1]
             for idx in cands:
                 a, b = rest[:idx], rest[idx + 1:]
                 if a.startswith("a/") and b.startswith("b/") and a[2:] == b[2:]:
