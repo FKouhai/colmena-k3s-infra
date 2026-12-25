@@ -13,6 +13,7 @@ import hmac
 import json
 import os
 import re
+import select
 import shutil
 import subprocess
 import tempfile
@@ -61,6 +62,7 @@ def api(method, path, body=None, accept="application/json"):
 
 
 MAX_DIFF_BYTES = 32 * 1024 * 1024
+MAX_RAW_DIFF_BYTES = 256 * 1024 * 1024
 
 
 class DiffTooLarge(Exception):
@@ -80,7 +82,7 @@ def _write_capped(src, out_fh, limit):
     return total
 
 
-def api_stream_diff(path, out_fh, limit=MAX_DIFF_BYTES):
+def api_stream_diff(path, out_fh, limit=MAX_RAW_DIFF_BYTES):
     # Stream a (potentially large) diff response to disk in chunks
     # instead of materializing it in memory; enforce limit while
     # streaming so an oversized diff never reaches disk in full.
@@ -106,25 +108,49 @@ def git(args, cwd=None):
     return r.stdout.decode("utf-8", errors="replace")
 
 
-def git_stream(args, cwd, out_fh, limit=MAX_DIFF_BYTES):
+def git_stream(args, cwd, out_fh, limit=MAX_RAW_DIFF_BYTES):
     # Stream git stdout (a potentially large diff) to a file instead
-    # of capturing it in memory, enforcing limit while streaming:
-    # on DiffTooLarge the child is killed and the partial file holds
-    # at most `limit` bytes.
+    # of capturing it in memory, enforcing limit and an overall
+    # deadline while streaming: on DiffTooLarge/timeout the child is
+    # killed and the partial file holds at most `limit` bytes. stderr
+    # goes to an anonymous temp file (never a PIPE), so a chatty child
+    # cannot deadlock against a full pipe buffer.
     cmd = _git_cmd(args)
     log("run:", " ".join(cmd[:6]), "...")
+    err_fh = tempfile.TemporaryFile()
     proc = subprocess.Popen(cmd, cwd=cwd, stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
+                            stderr=err_fh,
                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     try:
-        _write_capped(proc.stdout, out_fh, limit)
+        deadline = time.monotonic() + 300
+        total = 0
+        fd = proc.stdout.fileno()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise subprocess.TimeoutExpired(cmd, 300)
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                raise subprocess.TimeoutExpired(cmd, 300)
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise DiffTooLarge(total)
+            out_fh.write(chunk)
+        rc = proc.wait(timeout=max(0.0, deadline - time.monotonic()))
     except BaseException:
-        proc.kill()
+        if proc.poll() is None:
+            proc.kill()
         proc.wait()
         raise
-    rc = proc.wait(timeout=300)
+    finally:
+        proc.stdout.close()
     if rc != 0:
-        raise subprocess.CalledProcessError(rc, cmd, stderr=proc.stderr.read())
+        err_fh.seek(0)
+        raise subprocess.CalledProcessError(rc, cmd, stderr=err_fh.read(65536))
+    err_fh.close()
 
 
 def create_exclusive(path):
@@ -160,7 +186,79 @@ def iter_text_lines(fh):
         yield tail
 
 
-def filter_diff_file(raw_path, out_fh):
+def _decode_c_quoted(s):
+    escapes = {"a": 7, "b": 8, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11,
+               "\\": 92, '"': 34}
+    out = bytearray()
+    i = 0
+    while i < len(s):
+        if s[i] != "\\":
+            out.extend(s[i].encode())
+            i += 1
+            continue
+        i += 1
+        if i >= len(s):
+            out.append(92)
+            break
+        e = s[i]
+        if e in escapes:
+            out.append(escapes[e])
+            i += 1
+        elif e in "01234567":
+            val = 0
+            j = i
+            while j < len(s) and j < i + 3 and s[j] in "01234567":
+                val = val * 8 + int(s[j], 8)
+                j += 1
+            out.append(val & 0xFF)
+            i = j
+        else:
+            out.extend(e.encode())
+            i += 1
+    return out.decode("utf-8", errors="replace")
+
+
+def parse_diff_header(line):
+    # `diff --git a/<path> b/<path>`; git C-quotes paths containing
+    # special/non-ASCII bytes (`"a/caf\303\251.txt"`), in which case a
+    # plain \S+ regex finds no section boundary at all.
+    if not line.startswith("diff --git "):
+        return None
+    rest = line[len("diff --git "):]
+    tokens = []
+    i = 0
+    while i < len(rest) and len(tokens) < 2:
+        while i < len(rest) and rest[i] in " \t\n":
+            i += 1
+        if i >= len(rest):
+            break
+        if rest[i] == '"':
+            i += 1
+            start = i
+            escaped = False
+            while i < len(rest):
+                if escaped:
+                    escaped = False
+                elif rest[i] == "\\":
+                    escaped = True
+                elif rest[i] == '"':
+                    break
+                i += 1
+            tokens.append(_decode_c_quoted(rest[start:i]))
+            i += 1
+        else:
+            j = i
+            while j < len(rest) and rest[j] not in " \t\n":
+                j += 1
+            tokens.append(rest[i:j])
+            i = j
+    if len(tokens) < 2:
+        return None
+    p = tokens[1]
+    return p[2:] if p.startswith("b/") else p
+
+
+def filter_diff_file(raw_path, out_fh, budget=MAX_DIFF_BYTES):
     # Stream-filter a raw diff file into out_fh (binary), dropping
     # sections the model cannot meaningfully review (encrypted .age,
     # binary, unreadable content) in favor of markers, and return the
@@ -191,12 +289,16 @@ def filter_diff_file(raw_path, out_fh):
 
     with open(raw_path, "rb") as fh:
         for line in iter_text_lines(fh):
-            m = re.match(r"diff --git a/\S+ b/(\S+)", line)
-            if m:
+            path = parse_diff_header(line)
+            if path is not None:
                 finish()
-                sec = [m.group(1), out_fh.tell(), 0, 0, 0, False]
-                if sec[0].endswith(".age"):
-                    out_fh.write(f"[diff omitted: encrypted file {sec[0]}]\n".encode())
+                sec = [path, out_fh.tell(), 0, 0, 0, False]
+                if path.endswith(".age"):
+                    out_fh.write(f"[diff omitted: encrypted file {path}]\n".encode())
+                    sec[5] = True
+                elif out_fh.tell() >= budget:
+                    out_fh.write(f"[diff omitted: large diff (size cap) {path}"
+                                 " — read this file in the checkout]\n".encode())
                     sec[5] = True
                 else:
                     out_fh.write(line.encode())
@@ -218,6 +320,9 @@ def filter_diff_file(raw_path, out_fh):
             elif line.startswith("-") and not line.startswith("---"):
                 sec[3] += 1
             out_fh.write(line.encode())
+            if out_fh.tell() > budget:
+                omit(f"[diff omitted: large diff (size cap) {sec[0]}"
+                     " — read this file in the checkout]\n")
     finish()
     return changed
 
@@ -226,9 +331,9 @@ def scan_changed_paths(raw_path):
     paths = []
     with open(raw_path, "rb") as fh:
         for line in iter_text_lines(fh):
-            m = re.match(r"diff --git a/\S+ b/(\S+)", line)
-            if m:
-                paths.append(m.group(1))
+            p = parse_diff_header(line)
+            if p is not None:
+                paths.append(p)
     return paths
 
 
@@ -362,10 +467,11 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
         # write the filtered diff to review.diff for the model to read
         # in sections, instead of injecting (and truncating) the whole
         # diff into the prompt. The diff is streamed to disk (never
-        # held in memory) and filtered section-by-section from disk;
-        # above MAX_DIFF_BYTES it degrades to --shortstat plus
-        # read-the-file-locally markers. Falls back to the API diff
-        # (also streamed) on local failure.
+        # held in memory, raw-capped while streaming) and filtered
+        # section-by-section from disk with a per-section budget:
+        # sections past MAX_DIFF_BYTES become read-the-file-locally
+        # markers. Falls back to the API diff (also streamed) on
+        # local failure.
         raw_path = os.path.join(tmp, ".review-raw.diff")
         review_path = os.path.join(tmp, "review.diff")
         shortstat = ""
@@ -384,12 +490,12 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
                 with os.fdopen(create_exclusive(raw_path), "wb") as fh:
                     git_stream(["diff", rng], tmp, fh)
             except DiffTooLarge:
-                # Cap enforced while streaming: the partial raw file
-                # holds at most MAX_DIFF_BYTES. Treat as the oversized
-                # state (not a generic failure triggering API fallback,
-                # which would stream the same huge diff again).
+                # Raw cap enforced while streaming: the partial raw
+                # file holds at most MAX_RAW_DIFF_BYTES. Treat as the
+                # oversized state (not a generic failure triggering
+                # API fallback, which would stream it all again).
                 oversized = True
-                log(f"local diff exceeds {MAX_DIFF_BYTES} byte cap while streaming")
+                log(f"local diff exceeds {MAX_RAW_DIFF_BYTES} byte raw cap while streaming")
             if oversized:
                 # Derive the file list/stat from the fetched SHAs rather
                 # than scanning the truncated raw diff.
@@ -406,10 +512,6 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
             else:
                 log(f"local diff {rng[:12]}...{rng[-12:]} "
                     f"({os.path.getsize(raw_path)} bytes, streamed)")
-                try:
-                    shortstat = git(["diff", "--shortstat", rng], cwd=tmp).strip()
-                except Exception:  # noqa: BLE001 - stat is best effort
-                    shortstat = ""
         except Exception as e:  # noqa: BLE001 - fall back to API diff
             log("local diff failed, falling back to API diff:", repr(e))
             try:
@@ -448,8 +550,17 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
         # blind. Best-effort: any failure means a stateless review.
         context_block = ""
         try:
-            comments = json.loads(api(
-                "GET", f"/repos/{repo}/issues/{pr_number}/comments?limit=100"))
+            comments = []
+            for page in range(1, 11):
+                batch = json.loads(api(
+                    "GET", f"/repos/{repo}/issues/{pr_number}/comments"
+                           f"?limit=100&page={page}"))
+                if not isinstance(batch, list):
+                    break
+                comments.extend(batch)
+                if len(batch) < 100:
+                    break
+            comments.sort(key=lambda c: c.get("created_at") or "")
             prev = None
             for c in reversed(comments):
                 if str(c.get("id")) == str(ack_comment_id):
