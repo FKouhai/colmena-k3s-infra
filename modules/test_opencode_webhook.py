@@ -8,7 +8,9 @@ import io
 import json
 import os
 import subprocess as sp
+import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -60,6 +62,26 @@ class ParseDiffHeaderTests(unittest.TestCase):
     def test_quoted_age(self):
         line = 'diff --git "a/secrets/app.age" "b/secrets/app.age"\n'
         self.assertEqual(wh.parse_diff_header(line), "secrets/app.age")
+
+    def test_unquoted_spaces(self):
+        self.assertEqual(
+            wh.parse_diff_header("diff --git a/my file.txt b/my file.txt\n"),
+            "my file.txt")
+
+    def test_unquoted_rename_to_age(self):
+        self.assertEqual(
+            wh.parse_diff_header("diff --git a/old name.txt b/secret.age\n"),
+            "secret.age")
+
+    def test_quoted_first_unquoted_second(self):
+        # Git quotes each path independently; an unquoted b-side keeps
+        # its literal bytes (here: backslash escapes stay literal).
+        line = 'diff --git "a/caf\\303\\251.txt" b/caf\\303\\251.txt\n'
+        self.assertEqual(wh.parse_diff_header(line), "caf\\303\\251.txt")
+
+    def test_unquoted_first_quoted_second(self):
+        line = 'diff --git a/plain.txt "b/caf\\303\\251.txt"\n'
+        self.assertEqual(wh.parse_diff_header(line), "café.txt")
 
     def test_non_header(self):
         self.assertIsNone(wh.parse_diff_header("+diff --git a/x b/x\n"))
@@ -116,6 +138,68 @@ class FilterDiffFileTests(unittest.TestCase):
         self.assertNotIn("also-not-appear", out)
         self.assertIn("two.py", changed)
         self.assertIn("three.py", changed)
+
+
+    def test_truncated_last_section_omitted(self):
+        raw = (
+            "diff --git a/one.py b/one.py\n+kept-line\n"
+            "diff --git a/two.py b/two.py\n+partial-line-no-newline"
+        )
+        with tempfile.NamedTemporaryFile("wb", suffix=".diff", delete=False) as fh:
+            fh.write(raw.encode())
+            raw_path = fh.name
+        out = io.BytesIO()
+        try:
+            changed = wh.filter_diff_file(raw_path, out, truncated=True)
+        finally:
+            os.unlink(raw_path)
+        text = out.getvalue().decode()
+        self.assertIn("+kept-line", text)
+        self.assertNotIn("partial-line-no-newline", text)
+        self.assertIn("[diff omitted: truncated diff (size cap) two.py", text)
+        self.assertEqual(changed, ["one.py (+1/-0)", "two.py"])
+
+
+class GitStreamTests(unittest.TestCase):
+    def run_stub(self, script, limit=100000, timeout=10):
+        orig = wh._git_cmd
+        wh._git_cmd = lambda args: [sys.executable, "-c", script]
+        try:
+            out = io.BytesIO()
+            wh.git_stream(["diff"], ".", out, limit=limit, timeout=timeout)
+            return out.getvalue()
+        finally:
+            wh._git_cmd = orig
+
+    def test_stderr_flood_does_not_deadlock(self):
+        script = ("import sys; sys.stderr.write('e' * 300000);"
+                  "print('diff --git a/x b/x')")
+        self.assertIn(b"diff --git", self.run_stub(script))
+
+    def test_hang_before_output_times_out(self):
+        script = "import time; time.sleep(10)"
+        start = time.monotonic()
+        with self.assertRaises(sp.TimeoutExpired):
+            self.run_stub(script, timeout=1)
+        self.assertLess(time.monotonic() - start, 5)
+
+    def test_cap_while_streaming(self):
+        script = "import sys; sys.stdout.write('x' * 5000)"
+        out = io.BytesIO()
+        orig = wh._git_cmd
+        wh._git_cmd = lambda args: [sys.executable, "-c", script]
+        try:
+            with self.assertRaises(wh.DiffTooLarge):
+                wh.git_stream(["diff"], ".", out, limit=1000, timeout=10)
+        finally:
+            wh._git_cmd = orig
+        self.assertLessEqual(out.tell(), 1000)
+
+    def test_failure_includes_stderr(self):
+        script = "import sys; sys.stderr.write('boom'); sys.exit(3)"
+        with self.assertRaises(sp.CalledProcessError) as cm:
+            self.run_stub(script)
+        self.assertIn(b"boom", cm.exception.stderr)
 
 
 class ParseTriggerTests(unittest.TestCase):

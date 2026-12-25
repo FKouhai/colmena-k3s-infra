@@ -108,7 +108,7 @@ def git(args, cwd=None):
     return r.stdout.decode("utf-8", errors="replace")
 
 
-def git_stream(args, cwd, out_fh, limit=MAX_RAW_DIFF_BYTES):
+def git_stream(args, cwd, out_fh, limit=MAX_RAW_DIFF_BYTES, timeout=300):
     # Stream git stdout (a potentially large diff) to a file instead
     # of capturing it in memory, enforcing limit and an overall
     # deadline while streaming: on DiffTooLarge/timeout the child is
@@ -122,16 +122,16 @@ def git_stream(args, cwd, out_fh, limit=MAX_RAW_DIFF_BYTES):
                             stderr=err_fh,
                             env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     try:
-        deadline = time.monotonic() + 300
+        deadline = time.monotonic() + timeout
         total = 0
         fd = proc.stdout.fileno()
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise subprocess.TimeoutExpired(cmd, 300)
+                raise subprocess.TimeoutExpired(cmd, timeout)
             ready, _, _ = select.select([fd], [], [], remaining)
             if not ready:
-                raise subprocess.TimeoutExpired(cmd, 300)
+                raise subprocess.TimeoutExpired(cmd, timeout)
             chunk = os.read(fd, 65536)
             if not chunk:
                 break
@@ -144,12 +144,15 @@ def git_stream(args, cwd, out_fh, limit=MAX_RAW_DIFF_BYTES):
         if proc.poll() is None:
             proc.kill()
         proc.wait()
+        err_fh.close()
         raise
     finally:
         proc.stdout.close()
     if rc != 0:
         err_fh.seek(0)
-        raise subprocess.CalledProcessError(rc, cmd, stderr=err_fh.read(65536))
+        err = err_fh.read(65536)
+        err_fh.close()
+        raise subprocess.CalledProcessError(rc, cmd, stderr=err)
     err_fh.close()
 
 
@@ -218,47 +221,64 @@ def _decode_c_quoted(s):
     return out.decode("utf-8", errors="replace")
 
 
+def _take_quoted(s, i):
+    # s[i] == '"'; return (decoded token, index past closing quote).
+    i += 1
+    start = i
+    escaped = False
+    while i < len(s):
+        if escaped:
+            escaped = False
+        elif s[i] == "\\":
+            escaped = True
+        elif s[i] == '"':
+            break
+        i += 1
+    return _decode_c_quoted(s[start:i]), min(i + 1, len(s))
+
+
 def parse_diff_header(line):
-    # `diff --git a/<path> b/<path>`; git C-quotes paths containing
-    # special/non-ASCII bytes (`"a/caf\303\251.txt"`), in which case a
-    # plain \S+ regex finds no section boundary at all.
+    # `diff --git a/<path> b/<path>`. Git C-quotes paths containing
+    # special/non-ASCII bytes (`"a/caf\303\251.txt"`), but does NOT
+    # quote plain spaces, so unquoted headers must be split on the
+    # " b/" separator (preferring a split whose two sides match, the
+    # common non-rename case).
     if not line.startswith("diff --git "):
         return None
-    rest = line[len("diff --git "):]
-    tokens = []
-    i = 0
-    while i < len(rest) and len(tokens) < 2:
-        while i < len(rest) and rest[i] in " \t\n":
-            i += 1
-        if i >= len(rest):
-            break
-        if rest[i] == '"':
-            i += 1
-            start = i
-            escaped = False
-            while i < len(rest):
-                if escaped:
-                    escaped = False
-                elif rest[i] == "\\":
-                    escaped = True
-                elif rest[i] == '"':
+    rest = line[len("diff --git "):].rstrip("\r\n")
+    if rest.startswith('"'):
+        _tok1, j = _take_quoted(rest, 0)
+        rem = rest[j:].lstrip(" \t")
+        tok2 = _take_quoted(rem, 0)[0] if rem.startswith('"') else rem
+    else:
+        qidx = rest.find(' "b/')
+        cands = []
+        start = 0
+        while True:
+            idx = rest.find(" b/", start)
+            if idx < 0:
+                break
+            cands.append(idx)
+            start = idx + 1
+        if qidx >= 0 and (not cands or qidx < cands[0]):
+            tok2 = _take_quoted(rest, qidx + 1)[0]
+        elif cands:
+            chosen = cands[0]
+            for idx in cands:
+                a, b = rest[:idx], rest[idx + 1:]
+                if a.startswith("a/") and b.startswith("b/") and a[2:] == b[2:]:
+                    chosen = idx
                     break
-                i += 1
-            tokens.append(_decode_c_quoted(rest[start:i]))
-            i += 1
+            tok2 = rest[chosen + 1:]
         else:
-            j = i
-            while j < len(rest) and rest[j] not in " \t\n":
-                j += 1
-            tokens.append(rest[i:j])
-            i = j
-    if len(tokens) < 2:
-        return None
-    p = tokens[1]
-    return p[2:] if p.startswith("b/") else p
+            parts = rest.split(None, 1)
+            if len(parts) < 2:
+                return None
+            tok2 = parts[1]
+    return tok2[2:] if tok2.startswith("b/") else tok2
 
 
-def filter_diff_file(raw_path, out_fh, budget=MAX_DIFF_BYTES):
+def filter_diff_file(raw_path, out_fh, budget=MAX_DIFF_BYTES, truncated=False):
     # Stream-filter a raw diff file into out_fh (binary), dropping
     # sections the model cannot meaningfully review (encrypted .age,
     # binary, unreadable content) in favor of markers, and return the
@@ -298,7 +318,7 @@ def filter_diff_file(raw_path, out_fh, budget=MAX_DIFF_BYTES):
                     sec[5] = True
                 elif out_fh.tell() >= budget:
                     out_fh.write(f"[diff omitted: large diff (size cap) {path}"
-                                 " — read this file in the checkout]\n".encode())
+                                 " — read this file in the checkout if present]\n".encode())
                     sec[5] = True
                 else:
                     out_fh.write(line.encode())
@@ -322,19 +342,14 @@ def filter_diff_file(raw_path, out_fh, budget=MAX_DIFF_BYTES):
             out_fh.write(line.encode())
             if out_fh.tell() > budget:
                 omit(f"[diff omitted: large diff (size cap) {sec[0]}"
-                     " — read this file in the checkout]\n")
+                     " — read this file in the checkout if present]\n")
+    if truncated and sec is not None and not sec[5]:
+        # Raw stream hit the cap mid-section; the partial section is
+        # incomplete, so roll it back to a marker like the others.
+        omit(f"[diff omitted: truncated diff (size cap) {sec[0]}"
+             " — incomplete section]\n")
     finish()
     return changed
-
-
-def scan_changed_paths(raw_path):
-    paths = []
-    with open(raw_path, "rb") as fh:
-        for line in iter_text_lines(fh):
-            p = parse_diff_header(line)
-            if p is not None:
-                paths.append(p)
-    return paths
 
 
 def neutralize_unreadable(root):
@@ -474,8 +489,8 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
         # local failure.
         raw_path = os.path.join(tmp, ".review-raw.diff")
         review_path = os.path.join(tmp, "review.diff")
-        shortstat = ""
-        oversized = False
+        truncated = False
+        rng = None
         changed = None
         try:
             head_sha = git(["rev-parse", "HEAD"], cwd=tmp).strip()
@@ -490,26 +505,13 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
                 with os.fdopen(create_exclusive(raw_path), "wb") as fh:
                     git_stream(["diff", rng], tmp, fh)
             except DiffTooLarge:
-                # Raw cap enforced while streaming: the partial raw
-                # file holds at most MAX_RAW_DIFF_BYTES. Treat as the
-                # oversized state (not a generic failure triggering
-                # API fallback, which would stream it all again).
-                oversized = True
+                # Raw cap enforced while streaming (partial raw file
+                # holds at most MAX_RAW_DIFF_BYTES). Filter the partial
+                # raw diff below instead of discarding it or falling
+                # back to re-streaming the whole diff via the API.
+                truncated = True
                 log(f"local diff exceeds {MAX_RAW_DIFF_BYTES} byte raw cap while streaming")
-            if oversized:
-                # Derive the file list/stat from the fetched SHAs rather
-                # than scanning the truncated raw diff.
-                try:
-                    shortstat = git(["diff", "--shortstat", rng], cwd=tmp).strip()
-                except Exception:  # noqa: BLE001 - stat is best effort
-                    shortstat = ""
-                try:
-                    changed = [l.strip() for l in
-                               git(["diff", "--name-only", rng], cwd=tmp).splitlines()
-                               if l.strip()]
-                except Exception:  # noqa: BLE001 - fall back to header scan
-                    changed = scan_changed_paths(raw_path)
-            else:
+            if not truncated:
                 log(f"local diff {rng[:12]}...{rng[-12:]} "
                     f"({os.path.getsize(raw_path)} bytes, streamed)")
         except Exception as e:  # noqa: BLE001 - fall back to API diff
@@ -518,26 +520,37 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
                 with os.fdopen(create_exclusive(raw_path), "wb") as fh:
                     api_stream_diff(f"/repos/{repo}/pulls/{pr_number}.diff", fh)
             except DiffTooLarge:
-                oversized = True
-                changed = scan_changed_paths(raw_path)
+                truncated = True
         try:
-            if oversized:
-                if changed is None:
-                    changed = scan_changed_paths(raw_path)
-                with os.fdopen(create_exclusive(review_path), "w",
-                               encoding="utf-8") as fh:
-                    if shortstat:
-                        fh.write(shortstat + "\n\n")
-                    else:
-                        fh.write("[diff exceeds size cap; file list may be "
-                                 "incomplete]\n\n")
-                    for p in changed:
-                        fh.write(f"[diff omitted: large diff (size cap) {p}"
-                                 " — read this file in the checkout]\n")
-                log("wrote shortstat + markers instead of oversized diff")
-            else:
-                with os.fdopen(create_exclusive(review_path), "wb") as fh:
-                    changed = filter_diff_file(raw_path, fh)
+            with os.fdopen(create_exclusive(review_path), "wb") as fh:
+                changed = filter_diff_file(raw_path, fh, truncated=truncated)
+            if truncated:
+                # Append markers for files beyond the truncation point,
+                # derived completely from the fetched SHAs when possible
+                # (-z: NUL-delimited, no quoting/escaping games).
+                extra = []
+                note = ""
+                if rng:
+                    try:
+                        names = [n for n in git(
+                            ["diff", "--name-only", "-z", rng], cwd=tmp).split("\x00") if n]
+                        have = {re.sub(r" \(\+\d+/-\d+\)$", "", c) for c in changed}
+                        extra = [n for n in names if n not in have]
+                    except Exception:  # noqa: BLE001 - best effort
+                        note = "[diff truncated at size cap; file list may be incomplete]\n"
+                else:
+                    note = "[diff truncated at size cap; file list may be incomplete]\n"
+                if extra or note:
+                    fd = os.open(review_path,
+                                 os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        if note:
+                            fh.write(note)
+                        for p in extra:
+                            fh.write(f"[diff omitted: large diff (size cap) {p}"
+                                     " — read this file in the checkout if present]\n")
+                    changed = changed + extra
+                log("raw diff truncated at cap; filtered partial raw diff")
         finally:
             try:
                 os.unlink(raw_path)
