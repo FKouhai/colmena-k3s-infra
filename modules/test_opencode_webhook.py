@@ -323,6 +323,73 @@ class ProcessContextTests(unittest.TestCase):
         self.assertIn("addressed it, please recheck", snap["prompt"])
         self.assertNotIn("Reviewing #5 on request", snap["prompt"])
 
+    def test_truncated_diff_recovers_later_files(self):
+        ws = tempfile.mkdtemp()
+        wh.WORKSPACE = ws
+        snap = {}
+
+        def fake_git(args, cwd=None):
+            if args and args[0] == "rev-parse":
+                return "HEADSHA\n" if args[-1] == "HEAD" else "BASESHA\n"
+            joined = " ".join(args)
+            names = ["café.age", "café.txt", "my file.txt", "gone.txt"]
+            if "--name-status" in joined:
+                return ("A\x00café.age\x00M\x00café.txt\x00M\x00"
+                        "my file.txt\x00D\x00gone.txt\x00")
+            if "--name-only" in joined:
+                return "\x00".join(names) + "\x00"
+            return ""
+
+        def fake_git_stream(args, cwd, out_fh, limit=None):
+            joined = " ".join(args)
+            if "--" not in args:
+                out_fh.write(b'diff --git "a/caf\\303\\251.age" '
+                             b'"b/caf\\303\\251.age"\n+AGEBODY\n')
+                raise wh.DiffTooLarge(300)
+            if "gone.txt" in joined:
+                out_fh.write(b"diff --git a/gone.txt b/gone.txt\n"
+                             b"deleted file mode 100644\n--- a/gone.txt\n"
+                             b"+++ /dev/null\n@@ -1 +0,0 @@\n-gone-line\n")
+            elif "café.txt" in joined:
+                out_fh.write("diff --git a/café.txt b/café.txt\n+small-hunk\n".encode())
+            elif "my file" in joined:
+                out_fh.write(b"diff --git a/my file.txt b/my file.txt\n+spaced-hunk\n")
+            else:
+                out_fh.write(b"diff --git a/caf\xc3\xa9.age b/x.age\n+AGEBODY\n")
+
+        def fake_api(method, path, body=None, accept="application/json"):
+            if method == "GET" and path.endswith("/pulls/5"):
+                return json.dumps({"base": {"ref": "main"}})
+            if method == "GET" and "/comments" in path:
+                return "[]"
+            return "{}"
+
+        def fake_run(cmd, **kw):
+            snap["prompt"] = cmd[-1]
+            with open(os.path.join(kw["cwd"], "review.diff")) as fh:
+                snap["review"] = fh.read()
+            return types.SimpleNamespace(
+                stdout="**Verdict: approve** — ok\n", stderr="", returncode=0)
+
+        orig = (wh.git, wh.git_stream, wh.api, wh.subprocess)
+        wh.git, wh.git_stream, wh.api = fake_git, fake_git_stream, fake_api
+        wh.subprocess = types.SimpleNamespace(
+            run=fake_run, TimeoutExpired=sp.TimeoutExpired,
+            CalledProcessError=sp.CalledProcessError)
+        try:
+            wh.process("franky/colmena", 5, "T", "B",
+                       "https://example.invalid/x.git", "", "103", "franky")
+        finally:
+            wh.git, wh.git_stream, wh.api, wh.subprocess = orig
+        self.assertNotIn("AGEBODY", snap["review"])
+        self.assertIn("+small-hunk", snap["review"])
+        self.assertIn("+spaced-hunk", snap["review"])
+        self.assertIn("-gone-line", snap["review"])
+        self.assertNotIn("gone.txt — read this file in the checkout", snap["review"])
+        self.assertIn("café.txt", snap["prompt"])
+        self.assertIn("my file.txt", snap["prompt"])
+        self.assertIn("gone.txt", snap["prompt"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

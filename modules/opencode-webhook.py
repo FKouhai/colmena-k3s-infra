@@ -526,31 +526,60 @@ def process(repo, pr_number, title, body, clone_url, focus, ack_comment_id, trig
             with os.fdopen(create_exclusive(review_path), "wb") as fh:
                 changed = filter_diff_file(raw_path, fh, truncated=truncated)
             if truncated:
-                # Append markers for files beyond the truncation point,
-                # derived completely from the fetched SHAs when possible
-                # (-z: NUL-delimited, no quoting/escaping games).
+                # Recover each file past the raw-cap abort with its own
+                # per-file diff (status via --name-status -z), so one
+                # huge discarded section cannot starve later files and
+                # deletions are not described as readable in the checkout.
                 extra = []
                 note = ""
+                entries = []
                 if rng:
                     try:
-                        names = [n for n in git(
-                            ["diff", "--name-only", "-z", rng], cwd=tmp).split("\x00") if n]
-                        have = {re.sub(r" \(\+\d+/-\d+\)$", "", c) for c in changed}
-                        extra = [n for n in names if n not in have]
+                        toks = [t for t in git(["diff", "--name-status", "-z", rng],
+                                               cwd=tmp).split("\x00") if t]
+                        i = 0
+                        while i < len(toks):
+                            st, i = toks[i], i + 1
+                            if st[:1] in "RC" and i + 1 < len(toks):
+                                entries.append((st, toks[i + 1], toks[i:i + 2])); i += 2
+                            elif i < len(toks):
+                                entries.append((st, toks[i], toks[i:i + 1])); i += 1
                     except Exception:  # noqa: BLE001 - best effort
                         note = "[diff truncated at size cap; file list may be incomplete]\n"
                 else:
                     note = "[diff truncated at size cap; file list may be incomplete]\n"
-                if extra or note:
-                    fd = os.open(review_path,
-                                 os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+                have = {re.sub(r" \(\+\d+/-\d+\)$", "", c) for c in changed}
+                for st, p, specs in entries:
+                    if p in have:
+                        continue
+                    sub, per_trunc = [], False
+                    try:
+                        try:
+                            with os.fdopen(create_exclusive(raw_path), "wb") as fh:
+                                git_stream(["diff", rng, "--",
+                                            *[f":(literal){s}" for s in specs]], tmp, fh)
+                        except DiffTooLarge:
+                            per_trunc = True
+                        fd = os.open(review_path, os.O_RDWR | os.O_NOFOLLOW)
+                        with os.fdopen(fd, "r+b") as fh:
+                            fh.seek(0, os.SEEK_END)
+                            sub = filter_diff_file(raw_path, fh, truncated=per_trunc)
+                    except Exception:  # noqa: BLE001 - best effort per file
+                        log(f"per-file recovery failed for {p!r}")
+                    if sub:
+                        extra += sub
+                    else:
+                        label = ("deleted file; not present in the checkout" if st == "D"
+                                 else "read this file in the checkout if present")
+                        fd = os.open(review_path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(f"[diff omitted: large diff (size cap) {p} — {label}]\n")
+                        extra.append(p)
+                if note:
+                    fd = os.open(review_path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
                     with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                        if note:
-                            fh.write(note)
-                        for p in extra:
-                            fh.write(f"[diff omitted: large diff (size cap) {p}"
-                                     " — read this file in the checkout if present]\n")
-                    changed = changed + extra
+                        fh.write(note)
+                changed = changed + extra
                 log("raw diff truncated at cap; filtered partial raw diff")
         finally:
             try:
