@@ -149,6 +149,21 @@
             buildOnTarget = true;
           };
         };
+
+        oci-builder = {
+          imports = [
+            disko.nixosModules.disko
+            agenix.nixosModules.default
+            ./hosts/oci-builder.nix
+            ./hosts/oci-builder-disk.nix
+          ];
+          deployment = {
+            targetHost = "vulkan.fkouhailabs.net";
+            targetUser = "nixos";
+            tags = [ "builders" ];
+            buildOnTarget = true;
+          };
+        };
       };
 
       colmenaHive = colmena.lib.makeHive self.outputs.colmena;
