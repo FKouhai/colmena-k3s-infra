@@ -9,13 +9,13 @@
   imports = [
     ../modules/common.nix
     ../modules/storage-maintenance.nix
+    ../modules/circus/default.nix
   ];
 
   nixpkgs.hostPlatform = lib.mkDefault "aarch64-linux";
 
   networking = {
     hostName = "oci-builder";
-
     networkmanager.enable = lib.mkForce false;
     useNetworkd = true;
     useDHCP = false;
@@ -32,6 +32,54 @@
   };
 
   services.resolved.enable = true;
+
+  services = {
+    openssh.settings = {
+      PasswordAuthentication = false;
+      KbdInteractiveAuthentication = false;
+      PubkeyAuthentication = true;
+      AuthenticationMethods = "publickey";
+      MaxAuthTries = 3;
+    };
+
+    tailscale = {
+      enable = true;
+      useRoutingFeatures = "client";
+      extraUpFlags = [ "--accept-routes" ];
+      authKeyFile = config.age.secrets.tailscale-builder-authkey.path;
+    };
+  };
+
+  age.secrets = {
+    tailscale-builder-authkey.file = ../secrets/tailscale-builder-authkey.age;
+  };
+
+  systemd = {
+    tmpfiles.rules = [ "d /etc/age 0700 root root -" ];
+
+    services.pq-identity = {
+      description = "Generate post-quantum age identity (first boot)";
+      wantedBy = [ "multi-user.target" ];
+      unitConfig.ConditionPathExists = "!/etc/age/pq-identity";
+      serviceConfig = {
+        Type = "oneshot";
+        RemainAfterExit = true;
+        ExecStart = [
+          "${lib.getExe' pkgs.age "age-keygen"} -pq -o /etc/age/pq-identity"
+          "${lib.getExe' pkgs.age "age-keygen"} -y -o /etc/age/pq-identity.pub /etc/age/pq-identity"
+        ];
+      };
+    };
+  };
+
+  services.fail2ban = {
+    enable = true;
+    jails.sshd.settings = {
+      maxretry = 5;
+      findtime = "10m";
+      bantime = "1h";
+    };
+  };
 
   boot = {
     kernelPackages = pkgs.linuxPackages_latest;
