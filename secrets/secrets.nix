@@ -25,6 +25,7 @@ in
   "caddy-env.age".publicKeys = [
     pq.copernico
     pq.franky
+    pq.oci-builder
   ];
   "seaweed-s3-env.age".publicKeys = [
     pq.copernico
@@ -35,6 +36,35 @@ in
     pq.copernico
     pq.franky
   ];
+  # Tailscale auth key for oci-builder's (vulkan) tailnet join.
+  "tailscale-builder-authkey.age".publicKeys = [
+    pq.oci-builder
+    pq.franky
+  ];
+  # Circus (vulkan): declarative admin login / API key, binary-cache
+  # signing key, webhook-secret encryption key.
+  "circus-admin-password.age".publicKeys = [
+    pq.oci-builder
+    pq.franky
+  ];
+  "circus-admin-api-key.age".publicKeys = [
+    pq.oci-builder
+    pq.franky
+  ];
+  "circus-signing-key.age".publicKeys = [
+    pq.oci-builder
+    pq.franky
+  ];
+  "circus-webhook-encryption-key.age".publicKeys = [
+    pq.oci-builder
+    pq.franky
+  ];
+  # Pocket ID OIDC client secret for Circus dashboard login.
+  "circus-oidc-client-secret.age".publicKeys = [
+    pq.oci-builder
+    pq.franky
+  ];
+
   # K8s API OIDC drop-in (Pocket ID issuer + kubectl client ID). Content is
   # the full config.yaml.d snippet, so identifiers stay out of the public repo.
   "k8s-oidc.yaml.age".publicKeys = [
