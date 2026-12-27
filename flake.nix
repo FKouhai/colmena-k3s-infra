@@ -21,6 +21,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     nix-cachyos-kernel.url = "github:xddxdd/nix-cachyos-kernel";
+    circus.url = "github:manic-systems/circus/b4147cd11a1434a97915eeb86c8df920ff67cfbb";
   };
 
   outputs =
@@ -33,6 +34,7 @@
       microvm,
       nix-cachyos-kernel,
       colmena,
+      circus,
     }:
     let
       lib = nixpkgs.lib;
@@ -154,6 +156,7 @@
           imports = [
             disko.nixosModules.disko
             agenix.nixosModules.default
+            circus.nixosModules.default
             ./hosts/oci-builder.nix
             ./hosts/oci-builder-disk.nix
           ];
