@@ -35,6 +35,27 @@
           url = "${config.observability.lokiUrl}"
         }
       }
-    '';
+    ''
+    + lib.optionalString config.observability.alloy.prometheusRemoteWrite.enable (
+      lib.concatStringsSep "\n" (
+        lib.mapAttrsToList (
+          name: target:
+          ''
+            prometheus.scrape "${name}" {
+              targets = [{ "__address__" = "${target.address}", "__scheme__" = "${target.scheme}", "__metrics_path__" = "${target.metricsPath}", "job" = "${name}", "instance" = "${config.networking.hostName}" }]
+              scrape_interval = "60s"
+              forward_to = [prometheus.remote_write.default.receiver]
+            }
+          ''
+        ) config.observability.alloy.prometheusRemoteWrite.scrapeTargets
+      )
+      + ''
+        prometheus.remote_write "default" {
+          endpoint {
+            url = "${config.observability.alloy.prometheusRemoteWrite.url}"
+          }
+        }
+      ''
+    );
   };
 }
