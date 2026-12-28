@@ -9,6 +9,7 @@
   imports = [
     ../modules/common.nix
     ../modules/storage-maintenance.nix
+    ../modules/observability
     ../modules/circus/default.nix
   ];
 
@@ -71,6 +72,24 @@
       };
     };
   };
+
+  observability = {
+    alloy = {
+      enable = true;
+      prometheusRemoteWrite = {
+        enable = true;
+        scrapeTargets = {
+          circus.address = "127.0.0.1:3000";
+          circus.metricsPath = "/prometheus";
+          node.address = "127.0.0.1:9100";
+        };
+      };
+    };
+    nodeExporter.enable = true;
+  };
+
+  services.prometheus.exporters.node.openFirewall = lib.mkForce false;
+  networking.firewall.interfaces.tailscale0.allowedTCPPorts = [ 9100 ];
 
   services.fail2ban = {
     enable = true;
