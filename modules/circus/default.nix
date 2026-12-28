@@ -78,6 +78,11 @@
 
       logs.compress = true;
 
+      notifications = {
+        public_url = "https://oci-builder.tailde593.ts.net";
+        github_token_file = config.age.secrets.circus-github-token.path;
+      };
+
       signing = {
         enabled = true;
         key_file = config.age.secrets.circus-signing-key.path;
@@ -154,6 +159,7 @@
     circus-signing-key.file = ../../secrets/circus-signing-key.age;
     circus-webhook-encryption-key.file = ../../secrets/circus-webhook-encryption-key.age;
     circus-oidc-client-secret.file = ../../secrets/circus-oidc-client-secret.age;
+    circus-github-token.file = ../../secrets/circus-github-token.age;
     caddy-env.file = ../../secrets/caddy-env.age;
   };
 }
