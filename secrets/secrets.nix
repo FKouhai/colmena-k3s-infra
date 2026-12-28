@@ -64,6 +64,11 @@ in
     pq.oci-builder
     pq.franky
   ];
+  # GitHub token (Statuses write) for Circus native commit statuses.
+  "circus-github-token.age".publicKeys = [
+    pq.oci-builder
+    pq.franky
+  ];
 
   # K8s API OIDC drop-in (Pocket ID issuer + kubectl client ID). Content is
   # the full config.yaml.d snippet, so identifiers stay out of the public repo.
